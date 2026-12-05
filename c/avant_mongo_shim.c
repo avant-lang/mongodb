@@ -11,6 +11,43 @@ static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static _Thread_local char g_last_err[512];
 static _Thread_local char g_last_reply[16384];
 
+/* Session ID table so any CRUD method can attach a session via "$sessionId" in opts_json. */
+#define MAX_SESSIONS 256
+static pthread_mutex_t g_sess_mu = PTHREAD_MUTEX_INITIALIZER;
+static mongoc_client_session_t *g_sessions[MAX_SESSIONS];
+
+static int64_t register_session(mongoc_client_session_t *s) {
+    pthread_mutex_lock(&g_sess_mu);
+    for (int i = 1; i < MAX_SESSIONS; i++) {
+        if (!g_sessions[i]) {
+            g_sessions[i] = s;
+            pthread_mutex_unlock(&g_sess_mu);
+            return (int64_t)i;
+        }
+    }
+    pthread_mutex_unlock(&g_sess_mu);
+    return 0;
+}
+
+static mongoc_client_session_t *lookup_session(int64_t id) {
+    if (id <= 0 || id >= MAX_SESSIONS) return NULL;
+    pthread_mutex_lock(&g_sess_mu);
+    mongoc_client_session_t *s = g_sessions[id];
+    pthread_mutex_unlock(&g_sess_mu);
+    return s;
+}
+
+static void unregister_session(mongoc_client_session_t *s) {
+    pthread_mutex_lock(&g_sess_mu);
+    for (int i = 1; i < MAX_SESSIONS; i++) {
+        if (g_sessions[i] == s) {
+            g_sessions[i] = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sess_mu);
+}
+
 static void silent_log_handler(mongoc_log_level_t log_level, const char *log_domain, const char *message, void *user_data) {
     (void)log_level;
     (void)log_domain;
@@ -73,7 +110,36 @@ static bson_t *parse_json_opt(const char *json, int64_t len, int *had_err) {
     *had_err = 0;
     if (!json || len <= 0) return NULL;
     bson_t *doc = parse_json_req(json, len);
-    if (!doc) *had_err = 1;
+    if (!doc) {
+        *had_err = 1;
+        return NULL;
+    }
+    /* If caller passed "$sessionId": <int>, attach that mongoc_client_session_t cleanly. */
+    bson_iter_t it;
+    if (bson_iter_init_find(&it, doc, "$sessionId") && BSON_ITER_HOLDS_INT(&it)) {
+        int64_t sid = bson_iter_as_int64(&it);
+        mongoc_client_session_t *sess = lookup_session(sid);
+        bson_t *clean = bson_new();
+        bson_iter_t ci;
+        if (bson_iter_init(&ci, doc)) {
+            while (bson_iter_next(&ci)) {
+                if (strcmp(bson_iter_key(&ci), "$sessionId") != 0) {
+                    bson_append_iter(clean, bson_iter_key(&ci), -1, &ci);
+                }
+            }
+        }
+        bson_destroy(doc);
+        if (sess) {
+            bson_error_t err;
+            if (!mongoc_client_session_append(sess, clean, &err)) {
+                bson_destroy(clean);
+                set_err(err.message);
+                *had_err = 1;
+                return NULL;
+            }
+        }
+        return clean;
+    }
     return doc;
 }
 
@@ -1019,6 +1085,38 @@ char *avant_mongo_distinct(void *coll, const char *field, const char *filter_jso
     return out;
 }
 
+char *avant_mongo_count_legacy(void *coll, const char *filter_json, int64_t flen, const char *opts_json, int64_t olen) {
+    bson_t *filter = parse_json_req(filter_json, flen);
+    if (!filter) return NULL;
+    int oerr = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) {
+        bson_destroy(filter);
+        return NULL;
+    }
+    const char *cname = mongoc_collection_get_name((mongoc_collection_t *)coll);
+    bson_t cmd;
+    bson_init(&cmd);
+    BSON_APPEND_UTF8(&cmd, "count", cname);
+    BSON_APPEND_DOCUMENT(&cmd, "query", filter);
+    bson_destroy(filter);
+
+    bson_t reply;
+    bson_error_t err;
+    bool ok = mongoc_collection_read_command_with_opts((mongoc_collection_t *)coll, &cmd, NULL, opts, &reply, &err);
+    bson_destroy(&cmd);
+    if (opts) bson_destroy(opts);
+    if (!ok) {
+        set_last_reply_bson(&reply);
+        bson_destroy(&reply);
+        set_err(err.message);
+        return NULL;
+    }
+    char *out = bson_as_canonical_extended_json(&reply, NULL);
+    bson_destroy(&reply);
+    return out;
+}
+
 char *avant_mongo_find(void *coll, const char *filter_json, int64_t flen, const char *opts_json, int64_t olen) {
     bson_t *filter = parse_json_req(filter_json, flen);
     if (!filter) return NULL;
@@ -1189,4 +1287,654 @@ int32_t avant_mongo_drop(void *coll, const char *opts_json, int64_t olen) {
         return -1;
     }
     return 0;
+}
+
+/* ==================== Sessions & Transactions ==================== */
+
+typedef struct {
+    mongoc_client_session_t *session;
+    int64_t id;
+} AvantMongoSession;
+
+void *avant_mongo_start_session(void *handle) {
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    bson_error_t err;
+    mongoc_client_session_t *s = mongoc_client_start_session(ac->client, NULL, &err);
+    if (!s) {
+        set_err(err.message);
+        return NULL;
+    }
+    int64_t sid = register_session(s);
+    if (sid == 0) {
+        mongoc_client_session_destroy(s);
+        set_err("too many active sessions");
+        return NULL;
+    }
+    AvantMongoSession *as = (AvantMongoSession *)malloc(sizeof(AvantMongoSession));
+    as->session = s;
+    as->id = sid;
+    return as;
+}
+
+int64_t avant_mongo_session_id(void *sh) {
+    return sh ? ((AvantMongoSession *)sh)->id : 0;
+}
+
+int32_t avant_mongo_session_start_tx(void *sh, const char *opts_json, int64_t olen) {
+    AvantMongoSession *as = (AvantMongoSession *)sh;
+    mongoc_transaction_opt_t *topts = NULL;
+    if (opts_json && olen > 0) {
+        int oerr = 0;
+        bson_t *od = parse_json_opt(opts_json, olen, &oerr);
+        if (oerr) return -1;
+        if (od) {
+            topts = mongoc_transaction_opts_new();
+            bson_iter_t it;
+            if (bson_iter_init_find(&it, od, "readConcern") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
+                bson_iter_t ri;
+                if (bson_iter_recurse(&it, &ri) && bson_iter_find(&ri, "level") && BSON_ITER_HOLDS_UTF8(&ri)) {
+                    mongoc_read_concern_t *rc = mongoc_read_concern_new();
+                    mongoc_read_concern_set_level(rc, bson_iter_utf8(&ri, NULL));
+                    mongoc_transaction_opts_set_read_concern(topts, rc);
+                    mongoc_read_concern_destroy(rc);
+                }
+            }
+            if (bson_iter_init_find(&it, od, "writeConcern") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
+                bson_iter_t wi;
+                if (bson_iter_recurse(&it, &wi)) {
+                    mongoc_write_concern_t *wc = mongoc_write_concern_new();
+                    while (bson_iter_next(&wi)) {
+                        const char *k = bson_iter_key(&wi);
+                        if (strcmp(k, "w") == 0) {
+                            if (BSON_ITER_HOLDS_INT(&wi)) mongoc_write_concern_set_w(wc, (int32_t)bson_iter_as_int64(&wi));
+                            else if (BSON_ITER_HOLDS_UTF8(&wi)) {
+                                const char *ws = bson_iter_utf8(&wi, NULL);
+                                if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
+                                else mongoc_write_concern_set_wtag(wc, ws);
+                            }
+                        } else if ((strcmp(k, "j") == 0 || strcmp(k, "journal") == 0) && BSON_ITER_HOLDS_BOOL(&wi)) {
+                            mongoc_write_concern_set_journal(wc, bson_iter_bool(&wi));
+                        }
+                    }
+                    mongoc_transaction_opts_set_write_concern(topts, wc);
+                    mongoc_write_concern_destroy(wc);
+                }
+            }
+            if (bson_iter_init_find(&it, od, "readPreference") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
+                bson_iter_t rpi;
+                if (bson_iter_recurse(&it, &rpi) && bson_iter_find(&rpi, "mode") && BSON_ITER_HOLDS_UTF8(&rpi)) {
+                    const char *m = bson_iter_utf8(&rpi, NULL);
+                    mongoc_read_mode_t mode = MONGOC_READ_PRIMARY;
+                    if (strcmp(m, "secondary") == 0) mode = MONGOC_READ_SECONDARY;
+                    else if (strcmp(m, "primaryPreferred") == 0) mode = MONGOC_READ_PRIMARY_PREFERRED;
+                    else if (strcmp(m, "secondaryPreferred") == 0) mode = MONGOC_READ_SECONDARY_PREFERRED;
+                    else if (strcmp(m, "nearest") == 0) mode = MONGOC_READ_NEAREST;
+                    mongoc_read_prefs_t *rp = mongoc_read_prefs_new(mode);
+                    mongoc_transaction_opts_set_read_prefs(topts, rp);
+                    mongoc_read_prefs_destroy(rp);
+                }
+            }
+            bson_destroy(od);
+        }
+    }
+    bson_error_t err;
+    bool ok = mongoc_client_session_start_transaction(as->session, topts, &err);
+    if (topts) mongoc_transaction_opts_destroy(topts);
+    if (!ok) {
+        set_err(err.message);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t avant_mongo_session_commit_tx(void *sh) {
+    AvantMongoSession *as = (AvantMongoSession *)sh;
+    bson_t reply;
+    bson_error_t err;
+    bool ok = mongoc_client_session_commit_transaction(as->session, &reply, &err);
+    if (!ok) {
+        set_last_reply_bson(&reply);
+        bson_destroy(&reply);
+        set_err(err.message);
+        return -1;
+    }
+    bson_destroy(&reply);
+    return 0;
+}
+
+int32_t avant_mongo_session_abort_tx(void *sh) {
+    AvantMongoSession *as = (AvantMongoSession *)sh;
+    bson_error_t err;
+    if (!mongoc_client_session_abort_transaction(as->session, &err)) {
+        set_err(err.message);
+        return -1;
+    }
+    return 0;
+}
+
+void avant_mongo_session_destroy(void *sh) {
+    if (!sh) return;
+    AvantMongoSession *as = (AvantMongoSession *)sh;
+    unregister_session(as->session);
+    mongoc_client_session_destroy(as->session);
+    free(as);
+}
+
+/* ==================== Change Streams ==================== */
+
+static void *check_cs_init(mongoc_change_stream_t *cs) {
+    if (!cs) {
+        set_err("failed to create change stream");
+        return NULL;
+    }
+    bson_error_t err;
+    const bson_t *err_doc = NULL;
+    if (mongoc_change_stream_error_document(cs, &err, &err_doc)) {
+        set_last_reply_bson(err_doc);
+        set_err(err.message);
+        mongoc_change_stream_destroy(cs);
+        return NULL;
+    }
+    return cs;
+}
+
+void *avant_mongo_coll_watch(void *coll, const char *pipe_json, int64_t plen, const char *opts_json, int64_t olen) {
+    bson_t *pipe = parse_json_req(pipe_json, plen);
+    if (!pipe) return NULL;
+    int oerr = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) { bson_destroy(pipe); return NULL; }
+    mongoc_change_stream_t *cs = mongoc_collection_watch((const mongoc_collection_t *)coll, pipe, opts);
+    bson_destroy(pipe);
+    if (opts) bson_destroy(opts);
+    return check_cs_init(cs);
+}
+
+void *avant_mongo_db_watch(void *handle, const char *db_name, const char *pipe_json, int64_t plen, const char *opts_json, int64_t olen) {
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    bson_t *pipe = parse_json_req(pipe_json, plen);
+    if (!pipe) return NULL;
+    int oerr = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) { bson_destroy(pipe); return NULL; }
+    mongoc_database_t *db = mongoc_client_get_database(ac->client, db_name);
+    mongoc_change_stream_t *cs = mongoc_database_watch(db, pipe, opts);
+    mongoc_database_destroy(db);
+    bson_destroy(pipe);
+    if (opts) bson_destroy(opts);
+    return check_cs_init(cs);
+}
+
+void *avant_mongo_client_watch(void *handle, const char *pipe_json, int64_t plen, const char *opts_json, int64_t olen) {
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    bson_t *pipe = parse_json_req(pipe_json, plen);
+    if (!pipe) return NULL;
+    int oerr = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) { bson_destroy(pipe); return NULL; }
+    mongoc_change_stream_t *cs = mongoc_client_watch(ac->client, pipe, opts);
+    bson_destroy(pipe);
+    if (opts) bson_destroy(opts);
+    return check_cs_init(cs);
+}
+
+/* Returns: JSON string on event, "" (empty string) on no-event-yet, NULL on error. */
+char *avant_mongo_cs_next(void *cs_ptr) {
+    mongoc_change_stream_t *cs = (mongoc_change_stream_t *)cs_ptr;
+    const bson_t *doc = NULL;
+    if (mongoc_change_stream_next(cs, &doc)) {
+        return bson_as_canonical_extended_json(doc, NULL);
+    }
+    bson_error_t err;
+    const bson_t *err_doc = NULL;
+    if (mongoc_change_stream_error_document(cs, &err, &err_doc)) {
+        set_last_reply_bson(err_doc);
+        set_err(err.message);
+        return NULL;
+    }
+    char *empty = (char *)bson_malloc(1);
+    empty[0] = '\0';
+    return empty;
+}
+
+char *avant_mongo_cs_resume_token(void *cs_ptr) {
+    const bson_t *tok = mongoc_change_stream_get_resume_token((mongoc_change_stream_t *)cs_ptr);
+    if (!tok) return NULL;
+    return bson_as_canonical_extended_json(tok, NULL);
+}
+
+void avant_mongo_cs_destroy(void *cs_ptr) {
+    if (cs_ptr) mongoc_change_stream_destroy((mongoc_change_stream_t *)cs_ptr);
+}
+
+/* ==================== GridFS Bucket ==================== */
+
+void *avant_mongo_gridfs_new(void *handle, const char *db_name, const char *opts_json, int64_t olen) {
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    int oerr = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) return NULL;
+    mongoc_database_t *db = mongoc_client_get_database(ac->client, db_name);
+    bson_error_t err;
+    mongoc_gridfs_bucket_t *bucket = mongoc_gridfs_bucket_new(db, opts, NULL, &err);
+    mongoc_database_destroy(db);
+    if (opts) bson_destroy(opts);
+    if (!bucket) {
+        set_err(err.message);
+        return NULL;
+    }
+    return bucket;
+}
+
+void avant_mongo_gridfs_destroy(void *bucket) {
+    if (bucket) mongoc_gridfs_bucket_destroy((mongoc_gridfs_bucket_t *)bucket);
+}
+
+char *avant_mongo_gridfs_upload_hex(void *bucket, const char *filename, const char *hex, int64_t hlen, const char *opts_json, int64_t olen) {
+    size_t blen = 0;
+    uint8_t *bytes = decode_hex(hex, hlen, &blen);
+    if (!bytes) return NULL;
+    int oerr = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) { free(bytes); return NULL; }
+    bson_value_t file_id;
+    bson_error_t err;
+    mongoc_stream_t *stream = mongoc_gridfs_bucket_open_upload_stream((mongoc_gridfs_bucket_t *)bucket, filename, opts, &file_id, &err);
+    if (opts) bson_destroy(opts);
+    if (!stream) {
+        free(bytes);
+        set_err(err.message);
+        return NULL;
+    }
+    size_t off = 0;
+    while (off < blen) {
+        ssize_t w = mongoc_stream_write(stream, bytes + off, blen - off, -1);
+        if (w < 0) {
+            mongoc_gridfs_bucket_stream_error(stream, &err);
+            mongoc_stream_destroy(stream);
+            bson_value_destroy(&file_id);
+            free(bytes);
+            set_err(err.message);
+            return NULL;
+        }
+        off += (size_t)w;
+    }
+    free(bytes);
+    if (mongoc_stream_close(stream) != 0) {
+        mongoc_gridfs_bucket_stream_error(stream, &err);
+        mongoc_stream_destroy(stream);
+        bson_value_destroy(&file_id);
+        set_err(err.message);
+        return NULL;
+    }
+    mongoc_stream_destroy(stream);
+    bson_t id_doc;
+    bson_init(&id_doc);
+    BSON_APPEND_VALUE(&id_doc, "_id", &file_id);
+    bson_value_destroy(&file_id);
+    char *out = bson_as_canonical_extended_json(&id_doc, NULL);
+    bson_destroy(&id_doc);
+    return out;
+}
+
+static int bson_val_has_query_op(const bson_value_t *val) {
+    if (!val || val->value_type != BSON_TYPE_DOCUMENT) return 0;
+    bson_t sub;
+    if (!bson_init_static(&sub, val->value.v_doc.data, val->value.v_doc.data_len)) return 0;
+    bson_iter_t it;
+    if (bson_iter_init(&it, &sub)) {
+        while (bson_iter_next(&it)) {
+            if (bson_iter_key(&it)[0] == '$') return 1;
+        }
+    }
+    return 0;
+}
+
+char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int64_t ilen) {
+    /* id_doc_json is {"_id": <value>} */
+    bson_t *id_doc = parse_json_req(id_doc_json, ilen);
+    if (!id_doc) return NULL;
+    bson_iter_t it;
+    if (!bson_iter_init_find(&it, id_doc, "_id")) {
+        bson_destroy(id_doc);
+        set_err("download_hex expects {\"_id\": ...}");
+        return NULL;
+    }
+    const bson_value_t *val = bson_iter_value(&it);
+    if (bson_val_has_query_op(val)) {
+        bson_destroy(id_doc);
+        set_err("FileNotFound: query operator in file id");
+        return NULL;
+    }
+    bson_error_t err;
+    mongoc_stream_t *stream = mongoc_gridfs_bucket_open_download_stream((mongoc_gridfs_bucket_t *)bucket, val, &err);
+    bson_destroy(id_doc);
+    if (!stream) {
+        set_err(err.message);
+        return NULL;
+    }
+    size_t cap = 4096, len = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    uint8_t tmp[4096];
+    while (1) {
+        ssize_t r = mongoc_stream_read(stream, tmp, sizeof(tmp), 1, -1);
+        if (r < 0) {
+            mongoc_gridfs_bucket_stream_error(stream, &err);
+            mongoc_stream_destroy(stream);
+            free(buf);
+            set_err(err.message);
+            return NULL;
+        }
+        if (r == 0) break;
+        if (len + (size_t)r > cap) {
+            while (cap < len + (size_t)r) cap *= 2;
+            buf = (uint8_t *)realloc(buf, cap);
+        }
+        memcpy(buf + len, tmp, (size_t)r);
+        len += (size_t)r;
+    }
+    mongoc_stream_destroy(stream);
+    char *hex = encode_hex_upper(buf, len);
+    free(buf);
+    return hex;
+}
+
+int32_t avant_mongo_gridfs_delete(void *bucket, const char *id_doc_json, int64_t ilen) {
+    bson_t *id_doc = parse_json_req(id_doc_json, ilen);
+    if (!id_doc) return -1;
+    bson_iter_t it;
+    if (!bson_iter_init_find(&it, id_doc, "_id")) {
+        bson_destroy(id_doc);
+        set_err("delete_by_id expects {\"_id\": ...}");
+        return -1;
+    }
+    const bson_value_t *val = bson_iter_value(&it);
+    if (bson_val_has_query_op(val)) {
+        bson_destroy(id_doc);
+        set_err("FileNotFound: query operator in file id");
+        return -1;
+    }
+    bson_error_t err;
+    bool ok = mongoc_gridfs_bucket_delete_by_id((mongoc_gridfs_bucket_t *)bucket, val, &err);
+    bson_destroy(id_doc);
+    if (!ok) {
+        set_err(err.message);
+        return -1;
+    }
+    return 0;
+}
+
+char *avant_mongo_gridfs_find(void *bucket, const char *filter_json, int64_t flen, const char *opts_json, int64_t olen) {
+    bson_t *filter = parse_json_req(filter_json, flen);
+    if (!filter) return NULL;
+    int oerr = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) { bson_destroy(filter); return NULL; }
+    mongoc_cursor_t *cursor = mongoc_gridfs_bucket_find((mongoc_gridfs_bucket_t *)bucket, filter, opts);
+    bson_destroy(filter);
+    if (opts) bson_destroy(opts);
+    char *out = drain_cursor_json_array(cursor);
+    mongoc_cursor_destroy(cursor);
+    return out;
+}
+
+/* ==================== MongoDB 8.0 Client BulkWrite ==================== */
+
+char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int64_t wlen, const char *opts_json, int64_t olen) {
+    /* wrapped_json: {"models": [ {"insertOne": {"namespace": "db.c", "document": {...}}}, ... ]} */
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    bson_t *wrap = parse_json_req(wrapped_json, wlen);
+    if (!wrap) return NULL;
+    /* Parse raw opts_json first to extract $sessionId if present */
+    mongoc_client_session_t *bw_sess = NULL;
+    if (opts_json && olen > 0) {
+        bson_t *raw_o = parse_json_req(opts_json, olen);
+        if (raw_o) {
+            bson_iter_t si;
+            if (bson_iter_init_find(&si, raw_o, "$sessionId") && BSON_ITER_HOLDS_INT(&si)) {
+                bw_sess = lookup_session(bson_iter_as_int64(&si));
+            }
+            bson_destroy(raw_o);
+        }
+    }
+    int oerr = 0;
+    bson_t *opts_doc = parse_json_opt(opts_json, olen, &oerr);
+    if (oerr) { bson_destroy(wrap); return NULL; }
+
+    mongoc_bulkwrite_t *bw = mongoc_client_bulkwrite_new(ac->client);
+    if (bw_sess) mongoc_bulkwrite_set_session(bw, bw_sess);
+    mongoc_bulkwriteopts_t *bwopts = mongoc_bulkwriteopts_new();
+    if (opts_doc) {
+        bson_iter_t oi;
+        if (bson_iter_init(&oi, opts_doc)) {
+            while (bson_iter_next(&oi)) {
+                const char *k = bson_iter_key(&oi);
+                if (strcmp(k, "ordered") == 0 && BSON_ITER_HOLDS_BOOL(&oi)) {
+                    mongoc_bulkwriteopts_set_ordered(bwopts, bson_iter_bool(&oi));
+                } else if (strcmp(k, "bypassDocumentValidation") == 0 && BSON_ITER_HOLDS_BOOL(&oi)) {
+                    mongoc_bulkwriteopts_set_bypassdocumentvalidation(bwopts, bson_iter_bool(&oi));
+                } else if (strcmp(k, "verboseResults") == 0 && BSON_ITER_HOLDS_BOOL(&oi)) {
+                    mongoc_bulkwriteopts_set_verboseresults(bwopts, bson_iter_bool(&oi));
+                } else if (strcmp(k, "let") == 0 && BSON_ITER_HOLDS_DOCUMENT(&oi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_document(&oi, &dl, &d);
+                    bson_t ldoc; bson_init_static(&ldoc, d, dl);
+                    mongoc_bulkwriteopts_set_let(bwopts, &ldoc);
+                } else if (strcmp(k, "comment") == 0) {
+                    mongoc_bulkwriteopts_set_comment(bwopts, bson_iter_value(&oi));
+                } else if (strcmp(k, "writeConcern") == 0 && BSON_ITER_HOLDS_DOCUMENT(&oi)) {
+                    bson_iter_t wi;
+                    if (bson_iter_recurse(&oi, &wi)) {
+                        mongoc_write_concern_t *wc = mongoc_write_concern_new();
+                        while (bson_iter_next(&wi)) {
+                            const char *wk = bson_iter_key(&wi);
+                            if (strcmp(wk, "w") == 0 && BSON_ITER_HOLDS_INT(&wi)) {
+                                mongoc_write_concern_set_w(wc, (int32_t)bson_iter_as_int64(&wi));
+                            } else if (strcmp(wk, "w") == 0 && BSON_ITER_HOLDS_UTF8(&wi)) {
+                                const char *ws = bson_iter_utf8(&wi, NULL);
+                                if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
+                                else mongoc_write_concern_set_wtag(wc, ws);
+                            }
+                        }
+                        mongoc_bulkwriteopts_set_writeconcern(bwopts, wc);
+                        mongoc_write_concern_destroy(wc);
+                    }
+                }
+            }
+        }
+        bson_destroy(opts_doc);
+    }
+
+    bson_iter_t it, arr;
+    if (!bson_iter_init_find(&it, wrap, "models") || !BSON_ITER_HOLDS_ARRAY(&it) || !bson_iter_recurse(&it, &arr)) {
+        mongoc_bulkwriteopts_destroy(bwopts);
+        mongoc_bulkwrite_destroy(bw);
+        bson_destroy(wrap);
+        set_err("client_bulk_write expects {\"models\": [...]}");
+        return NULL;
+    }
+
+    bson_error_t err;
+    while (bson_iter_next(&arr)) {
+        if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) continue;
+        bson_iter_t mi;
+        if (!bson_iter_recurse(&arr, &mi) || !bson_iter_next(&mi) || !BSON_ITER_HOLDS_DOCUMENT(&mi)) continue;
+        const char *op = bson_iter_key(&mi);
+        const uint8_t *mdata; uint32_t mlen;
+        bson_iter_document(&mi, &mlen, &mdata);
+        bson_t mdoc; bson_init_static(&mdoc, mdata, mlen);
+
+        bson_iter_t nsi;
+        if (!bson_iter_init_find(&nsi, &mdoc, "namespace") || !BSON_ITER_HOLDS_UTF8(&nsi)) {
+            mongoc_bulkwriteopts_destroy(bwopts);
+            mongoc_bulkwrite_destroy(bw);
+            bson_destroy(wrap);
+            set_err("clientBulkWrite model missing namespace");
+            return NULL;
+        }
+        const char *ns = bson_iter_utf8(&nsi, NULL);
+        bool ok = true;
+
+        if (strcmp(op, "insertOne") == 0) {
+            bson_iter_t di;
+            if (bson_iter_init_find(&di, &mdoc, "document") && BSON_ITER_HOLDS_DOCUMENT(&di)) {
+                const uint8_t *d; uint32_t dl; bson_iter_document(&di, &dl, &d);
+                bson_t doc; bson_init_static(&doc, d, dl);
+                ok = mongoc_bulkwrite_append_insertone(bw, ns, &doc, NULL, &err);
+            }
+        } else if (strcmp(op, "updateOne") == 0 || strcmp(op, "updateMany") == 0) {
+            bson_t filter = BSON_INITIALIZER, upd = BSON_INITIALIZER;
+            bson_iter_t fi;
+            if (bson_iter_init_find(&fi, &mdoc, "filter") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                bson_destroy(&filter); bson_init_static(&filter, d, dl);
+            }
+            if (bson_iter_init_find(&fi, &mdoc, "update") && (BSON_ITER_HOLDS_DOCUMENT(&fi) || BSON_ITER_HOLDS_ARRAY(&fi))) {
+                const uint8_t *d; uint32_t dl;
+                if (BSON_ITER_HOLDS_ARRAY(&fi)) bson_iter_array(&fi, &dl, &d);
+                else bson_iter_document(&fi, &dl, &d);
+                bson_destroy(&upd); bson_init_static(&upd, d, dl);
+            }
+            if (strcmp(op, "updateOne") == 0) {
+                mongoc_bulkwrite_updateoneopts_t *uo = mongoc_bulkwrite_updateoneopts_new();
+                if (bson_iter_init_find(&fi, &mdoc, "upsert") && BSON_ITER_HOLDS_BOOL(&fi)) mongoc_bulkwrite_updateoneopts_set_upsert(uo, bson_iter_bool(&fi));
+                if (bson_iter_init_find(&fi, &mdoc, "collation") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                    bson_t col; bson_init_static(&col, d, dl);
+                    mongoc_bulkwrite_updateoneopts_set_collation(uo, &col);
+                }
+                if (bson_iter_init_find(&fi, &mdoc, "hint")) mongoc_bulkwrite_updateoneopts_set_hint(uo, bson_iter_value(&fi));
+                if (bson_iter_init_find(&fi, &mdoc, "arrayFilters") && BSON_ITER_HOLDS_ARRAY(&fi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_array(&fi, &dl, &d);
+                    bson_t af; bson_init_static(&af, d, dl);
+                    mongoc_bulkwrite_updateoneopts_set_arrayfilters(uo, &af);
+                }
+                if (bson_iter_init_find(&fi, &mdoc, "sort") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                    bson_t so; bson_init_static(&so, d, dl);
+                    mongoc_bulkwrite_updateoneopts_set_sort(uo, &so);
+                }
+                ok = mongoc_bulkwrite_append_updateone(bw, ns, &filter, &upd, uo, &err);
+                mongoc_bulkwrite_updateoneopts_destroy(uo);
+            } else {
+                mongoc_bulkwrite_updatemanyopts_t *uo = mongoc_bulkwrite_updatemanyopts_new();
+                if (bson_iter_init_find(&fi, &mdoc, "upsert") && BSON_ITER_HOLDS_BOOL(&fi)) mongoc_bulkwrite_updatemanyopts_set_upsert(uo, bson_iter_bool(&fi));
+                if (bson_iter_init_find(&fi, &mdoc, "collation") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                    bson_t col; bson_init_static(&col, d, dl);
+                    mongoc_bulkwrite_updatemanyopts_set_collation(uo, &col);
+                }
+                if (bson_iter_init_find(&fi, &mdoc, "hint")) mongoc_bulkwrite_updatemanyopts_set_hint(uo, bson_iter_value(&fi));
+                if (bson_iter_init_find(&fi, &mdoc, "arrayFilters") && BSON_ITER_HOLDS_ARRAY(&fi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_array(&fi, &dl, &d);
+                    bson_t af; bson_init_static(&af, d, dl);
+                    mongoc_bulkwrite_updatemanyopts_set_arrayfilters(uo, &af);
+                }
+                ok = mongoc_bulkwrite_append_updatemany(bw, ns, &filter, &upd, uo, &err);
+                mongoc_bulkwrite_updatemanyopts_destroy(uo);
+            }
+        } else if (strcmp(op, "replaceOne") == 0) {
+            bson_t filter = BSON_INITIALIZER, rep = BSON_INITIALIZER;
+            bson_iter_t fi;
+            if (bson_iter_init_find(&fi, &mdoc, "filter") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                bson_destroy(&filter); bson_init_static(&filter, d, dl);
+            }
+            if (bson_iter_init_find(&fi, &mdoc, "replacement") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                bson_destroy(&rep); bson_init_static(&rep, d, dl);
+            }
+            mongoc_bulkwrite_replaceoneopts_t *ro = mongoc_bulkwrite_replaceoneopts_new();
+            if (bson_iter_init_find(&fi, &mdoc, "upsert") && BSON_ITER_HOLDS_BOOL(&fi)) mongoc_bulkwrite_replaceoneopts_set_upsert(ro, bson_iter_bool(&fi));
+            if (bson_iter_init_find(&fi, &mdoc, "collation") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                bson_t col; bson_init_static(&col, d, dl);
+                mongoc_bulkwrite_replaceoneopts_set_collation(ro, &col);
+            }
+            if (bson_iter_init_find(&fi, &mdoc, "hint")) mongoc_bulkwrite_replaceoneopts_set_hint(ro, bson_iter_value(&fi));
+            if (bson_iter_init_find(&fi, &mdoc, "sort") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                bson_t so; bson_init_static(&so, d, dl);
+                mongoc_bulkwrite_replaceoneopts_set_sort(ro, &so);
+            }
+            ok = mongoc_bulkwrite_append_replaceone(bw, ns, &filter, &rep, ro, &err);
+            mongoc_bulkwrite_replaceoneopts_destroy(ro);
+        } else if (strcmp(op, "deleteOne") == 0 || strcmp(op, "deleteMany") == 0) {
+            bson_t filter = BSON_INITIALIZER;
+            bson_iter_t fi;
+            if (bson_iter_init_find(&fi, &mdoc, "filter") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                bson_destroy(&filter); bson_init_static(&filter, d, dl);
+            }
+            if (strcmp(op, "deleteOne") == 0) {
+                mongoc_bulkwrite_deleteoneopts_t *do1 = mongoc_bulkwrite_deleteoneopts_new();
+                if (bson_iter_init_find(&fi, &mdoc, "collation") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                    bson_t col; bson_init_static(&col, d, dl);
+                    mongoc_bulkwrite_deleteoneopts_set_collation(do1, &col);
+                }
+                if (bson_iter_init_find(&fi, &mdoc, "hint")) mongoc_bulkwrite_deleteoneopts_set_hint(do1, bson_iter_value(&fi));
+                ok = mongoc_bulkwrite_append_deleteone(bw, ns, &filter, do1, &err);
+                mongoc_bulkwrite_deleteoneopts_destroy(do1);
+            } else {
+                mongoc_bulkwrite_deletemanyopts_t *dom = mongoc_bulkwrite_deletemanyopts_new();
+                if (bson_iter_init_find(&fi, &mdoc, "collation") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                    const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                    bson_t col; bson_init_static(&col, d, dl);
+                    mongoc_bulkwrite_deletemanyopts_set_collation(dom, &col);
+                }
+                if (bson_iter_init_find(&fi, &mdoc, "hint")) mongoc_bulkwrite_deletemanyopts_set_hint(dom, bson_iter_value(&fi));
+                ok = mongoc_bulkwrite_append_deletemany(bw, ns, &filter, dom, &err);
+                mongoc_bulkwrite_deletemanyopts_destroy(dom);
+            }
+        }
+        if (!ok) {
+            mongoc_bulkwriteopts_destroy(bwopts);
+            mongoc_bulkwrite_destroy(bw);
+            bson_destroy(wrap);
+            set_err(err.message);
+            return NULL;
+        }
+    }
+    bson_destroy(wrap);
+
+    mongoc_bulkwritereturn_t ret = mongoc_bulkwrite_execute(bw, bwopts);
+    mongoc_bulkwriteopts_destroy(bwopts);
+    mongoc_bulkwrite_destroy(bw);
+
+    if (ret.exc) {
+        bson_error_t be;
+        if (mongoc_bulkwriteexception_error(ret.exc, &be)) {
+            set_err(be.message);
+        } else {
+            set_err("clientBulkWrite exception");
+        }
+        const bson_t *er = mongoc_bulkwriteexception_errorreply(ret.exc);
+        set_last_reply_bson(er);
+        mongoc_bulkwriteexception_destroy(ret.exc);
+        if (ret.res) mongoc_bulkwriteresult_destroy(ret.res);
+        return NULL;
+    }
+
+    bson_t out;
+    bson_init(&out);
+    if (ret.res) {
+        BSON_APPEND_BOOL(&out, "acknowledged", true);
+        BSON_APPEND_INT64(&out, "insertedCount", mongoc_bulkwriteresult_insertedcount(ret.res));
+        BSON_APPEND_INT64(&out, "upsertedCount", mongoc_bulkwriteresult_upsertedcount(ret.res));
+        BSON_APPEND_INT64(&out, "matchedCount", mongoc_bulkwriteresult_matchedcount(ret.res));
+        BSON_APPEND_INT64(&out, "modifiedCount", mongoc_bulkwriteresult_modifiedcount(ret.res));
+        BSON_APPEND_INT64(&out, "deletedCount", mongoc_bulkwriteresult_deletedcount(ret.res));
+        const bson_t *ir = mongoc_bulkwriteresult_insertresults(ret.res);
+        if (ir) BSON_APPEND_DOCUMENT(&out, "insertResults", ir);
+        const bson_t *ur = mongoc_bulkwriteresult_updateresults(ret.res);
+        if (ur) BSON_APPEND_DOCUMENT(&out, "updateResults", ur);
+        const bson_t *dr = mongoc_bulkwriteresult_deleteresults(ret.res);
+        if (dr) BSON_APPEND_DOCUMENT(&out, "deleteResults", dr);
+        mongoc_bulkwriteresult_destroy(ret.res);
+    } else {
+        BSON_APPEND_BOOL(&out, "acknowledged", false);
+    }
+    char *j = bson_as_canonical_extended_json(&out, NULL);
+    bson_destroy(&out);
+    return j;
 }

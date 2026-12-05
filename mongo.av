@@ -26,10 +26,30 @@ lib MongoC {
   fun blocking avant_mongo_count(coll: Ptr(Void), filter_json: String, flen: Int, opts_json: String, olen: Int): Int
   fun blocking avant_mongo_estimated_count(coll: Ptr(Void), opts_json: String, olen: Int): Int
   fun blocking avant_mongo_distinct(coll: Ptr(Void), field: String, filter_json: String, flen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_count_legacy(coll: Ptr(Void), filter_json: String, flen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_find(coll: Ptr(Void), filter_json: String, flen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_aggregate(coll: Ptr(Void), pipeline_json: String, plen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_bulk_write(coll: Ptr(Void), wrapped_json: String, wlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_drop(coll: Ptr(Void), opts_json: String, olen: Int): Int32
+  fun avant_mongo_start_session(client: Ptr(Void)): Ptr(Void)?
+  fun avant_mongo_session_id(sh: Ptr(Void)): Int
+  fun avant_mongo_session_start_tx(sh: Ptr(Void), opts_json: String, olen: Int): Int32
+  fun blocking avant_mongo_session_commit_tx(sh: Ptr(Void)): Int32
+  fun blocking avant_mongo_session_abort_tx(sh: Ptr(Void)): Int32
+  fun avant_mongo_session_destroy(sh: Ptr(Void))
+  fun blocking avant_mongo_coll_watch(coll: Ptr(Void), pipe_json: String, plen: Int, opts_json: String, olen: Int): Ptr(Void)?
+  fun blocking avant_mongo_db_watch(client: Ptr(Void), db: String, pipe_json: String, plen: Int, opts_json: String, olen: Int): Ptr(Void)?
+  fun blocking avant_mongo_client_watch(client: Ptr(Void), pipe_json: String, plen: Int, opts_json: String, olen: Int): Ptr(Void)?
+  fun blocking avant_mongo_cs_next(cs: Ptr(Void)): Ptr(UInt8)?
+  fun avant_mongo_cs_resume_token(cs: Ptr(Void)): Ptr(UInt8)?
+  fun avant_mongo_cs_destroy(cs: Ptr(Void))
+  fun avant_mongo_gridfs_new(client: Ptr(Void), db: String, opts_json: String, olen: Int): Ptr(Void)?
+  fun avant_mongo_gridfs_destroy(bucket: Ptr(Void))
+  fun blocking avant_mongo_gridfs_upload_hex(bucket: Ptr(Void), filename: String, hex: String, hlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_gridfs_download_hex(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_gridfs_delete(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Int32
+  fun blocking avant_mongo_gridfs_find(bucket: Ptr(Void), filter_json: String, flen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_client_bulk_write(client: Ptr(Void), wrapped_json: String, wlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
 }
 
 pub struct MongoError: Error {
@@ -243,6 +263,16 @@ pub class Collection {
     MongoError { msg: "collection closed" }
   }
 
+  pub fn count(filter_json: String = "{}", opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_count_legacy(h, filter_json, filter_json.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "collection closed" }
+  }
+
   pub fn aggregate(pipeline_json: String, opts_json: String = ""): String | MongoError {
     if h = self.handle {
       if out = MongoC.avant_mongo_aggregate(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
@@ -271,6 +301,179 @@ pub class Collection {
       return
     }
     return MongoError { msg: "collection closed" }
+  }
+
+  pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
+    if h = self.handle {
+      if cs = MongoC.avant_mongo_coll_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
+        return ChangeStream.new(cs)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "collection closed" }
+  }
+}
+
+pub class Session {
+  handle: Ptr(Void)?
+
+  fn initialize(self.handle) {
+  }
+
+  pub fn is_closed: Bool {
+    if _ = self.handle {
+      return false
+    }
+    true
+  }
+
+  pub fn id: Int {
+    if h = self.handle {
+      return MongoC.avant_mongo_session_id(h)
+    }
+    0
+  }
+
+  pub fn start_transaction(opts_json: String = ""): Void | MongoError {
+    if h = self.handle {
+      if MongoC.avant_mongo_session_start_tx(h, opts_json, opts_json.size).to_i() != 0 {
+        return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+      }
+      return
+    }
+    return MongoError { msg: "session closed" }
+  }
+
+  pub fn commit_transaction: Void | MongoError {
+    if h = self.handle {
+      if MongoC.avant_mongo_session_commit_tx(h).to_i() != 0 {
+        return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+      }
+      return
+    }
+    return MongoError { msg: "session closed" }
+  }
+
+  pub fn abort_transaction: Void | MongoError {
+    if h = self.handle {
+      if MongoC.avant_mongo_session_abort_tx(h).to_i() != 0 {
+        return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+      }
+      return
+    }
+    return MongoError { msg: "session closed" }
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      MongoC.avant_mongo_session_destroy(h)
+    }
+  }
+}
+
+pub class ChangeStream {
+  handle: Ptr(Void)?
+
+  fn initialize(self.handle) {
+  }
+
+  pub fn is_closed: Bool {
+    if _ = self.handle {
+      return false
+    }
+    true
+  }
+
+  pub fn next: String? | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_cs_next(h) {
+        s = take_c_str(out)
+        if s.size == 0 {
+          return nil
+        }
+        return s
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "change stream closed" }
+  }
+
+  pub fn resume_token: String? {
+    if h = self.handle {
+      if tok = MongoC.avant_mongo_cs_resume_token(h) {
+        return take_c_str(tok)
+      }
+    }
+    nil
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      MongoC.avant_mongo_cs_destroy(h)
+    }
+  }
+}
+
+pub class GridFSBucket {
+  handle: Ptr(Void)?
+
+  fn initialize(self.handle) {
+  }
+
+  pub fn is_closed: Bool {
+    if _ = self.handle {
+      return false
+    }
+    true
+  }
+
+  pub fn upload_hex(filename: String, data_hex: String, opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_gridfs_upload_hex(h, filename, data_hex, data_hex.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "bucket closed" }
+  }
+
+  pub fn download_hex(id_doc_json: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_gridfs_download_hex(h, id_doc_json, id_doc_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "bucket closed" }
+  }
+
+  pub fn delete_by_id(id_doc_json: String): Void | MongoError {
+    if h = self.handle {
+      if MongoC.avant_mongo_gridfs_delete(h, id_doc_json, id_doc_json.size).to_i() != 0 {
+        return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+      }
+      return
+    }
+    return MongoError { msg: "bucket closed" }
+  }
+
+  pub fn find(filter_json: String = "{}", opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_gridfs_find(h, filter_json, filter_json.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "bucket closed" }
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      MongoC.avant_mongo_gridfs_destroy(h)
+    }
   }
 }
 
@@ -345,6 +548,56 @@ pub class Client {
   pub fn ping(db: String = "admin"): Void | MongoError {
     _ = self.run_command(db, "{\"ping\": 1}")?
     return
+  }
+
+  pub fn start_session: Session | MongoError {
+    if h = self.handle {
+      if s = MongoC.avant_mongo_start_session(h) {
+        return Session.new(s)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
+  }
+
+  pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
+    if h = self.handle {
+      if cs = MongoC.avant_mongo_client_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
+        return ChangeStream.new(cs)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
+  }
+
+  pub fn database_watch(db: String, pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
+    if h = self.handle {
+      if cs = MongoC.avant_mongo_db_watch(h, db, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
+        return ChangeStream.new(cs)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
+  }
+
+  pub fn gridfs_bucket(db: String, opts_json: String = ""): GridFSBucket | MongoError {
+    if h = self.handle {
+      if b = MongoC.avant_mongo_gridfs_new(h, db, opts_json, opts_json.size) {
+        return GridFSBucket.new(b)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
+  }
+
+  pub fn bulk_write(wrapped_models_json: String, opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_client_bulk_write(h, wrapped_models_json, wrapped_models_json.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
   }
 }
 

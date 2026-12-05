@@ -2,6 +2,16 @@
 
 A fast, type-safe MongoDB client for Avant backed by [mongo-c-driver](https://github.com/mongodb/mongo-c-driver) (`libmongoc2` + `libbson2`) via Avant's native C FFI. Documents and options are exchanged as JSON / Extended JSON strings (composing directly with `std.json`), and all blocking network calls release the GC safepoint via `blocking`.
 
+## Features
+
+- Full Collection & Database CRUD (`insert_one`, `insert_many`, `find`, `find_one`, `find_one_and_delete`, `find_one_and_replace`, `find_one_and_update`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate`, `database_aggregate`, `bulk_write`, `run_command`, `ping`, `drop`)
+- MongoDB 8.0 Client-Level `Client.bulk_write`
+- Explicit Sessions & Multi-Document ACID Transactions (`Client.start_session`, `start_transaction`, `commit_transaction`, `abort_transaction`)
+- Change Streams (`Collection.watch`, `Client.database_watch`, `Client.watch`, `next`, `resume_token`)
+- GridFS (`Client.gridfs_bucket`, `upload_hex`, `download_hex`, `delete_by_id`, `find`)
+- BSON Corpus & Extended JSON utilities (`bson_hex_to_canonical`, `bson_hex_to_relaxed`, `bson_extjson_to_hex`) and Credential-Redacted URI Parser (`parse_uri`)
+- APM Command-Started Event Capture (`connect_with_apm`, `take_events`)
+
 ## Requirements
 
 - Avant `>= 0.59.0`
@@ -21,42 +31,31 @@ mongo = "source"
 
 Then run `avant fetch`.
 
-## Usage
-
-```avant
-import mongo
-
-fn main {
-  if c = mongo.connect("mongodb://127.0.0.1:27017") {
-    defer c.close()
-    _ = c.ping()
-    if users = c.collection("app", "users") {
-      defer users.close()
-      _ = users.insert_one("{\"name\": \"Ada\", \"role\": \"admin\"}")
-      puts(users.find("{\"role\": \"admin\"}") ?? "[]")
-    }
-  }
-}
-```
-
 ## Testing, Coverage & Official MongoDB Spec Suites
 
-Unit & wire-protocol tests (**100% Stmts / Branch / Funcs / Lines** coverage on `mongo.av`):
+Unit & wire-protocol tests (**129/129 passed**, **100% Stmts / Branch / Funcs / Lines** coverage on `mongo.av`):
 
 ```sh
 avant test --coverage
 ```
 
-Official `mongodb/specifications` suites (`tools/spec_cli.av`, `tools/run_spec_tests.py`, `tools/run_crud_spec.py`):
+Official `mongodb/specifications` suites (`tools/spec_cli.av`, `tools/run_spec_tests.py`, `tools/run_unified_spec.py`) verified against a live MongoDB `8.0.4` replica set:
 
-- **BSON Corpus (`source/bson-corpus/tests/*.json`):** **986 / 986 (100%)**
-- **Unified CRUD (`source/crud/tests/unified/*.json`, live MongoDB 8.0.4 replica set):** **334 / 334 (100%)** of applicable tests (`clientBulkWrite` deferred to Wave 2)
-- **Connection String & URI Options (`source/connection-string/tests/*.json`, `source/uri-options/tests/*.json`):** **354 / 360 (98.3%)** (100% of `credential-disclosure`, `proxy-options`, and `srv-options`; remaining 6 are upstream `libmongoc2` 2.2.2 parser limitations on `CANONICALIZE_HOST_NAME:forward` and multiple `.sock` hosts with dotted DB names)
+| Official Suite | Passed | Failed |
+| --- | ---: | ---: |
+| **BSON Corpus** (`source/bson-corpus/tests/*.json`) | **986 / 986 (100%)** | **0** |
+| **Unified CRUD + Client BulkWrite** (`source/crud/tests/unified/*.json`) | **384 / 384 (100%)** | **0** |
+| **Retryable Reads** (`source/retryable-reads/tests/unified/*.json`) | **169 / 169 (100%)** | **0** |
+| **Retryable Writes** (`source/retryable-writes/tests/unified/*.json`) | **118 / 118 (100%)** | **0** |
+| **Change Streams** (`source/change-streams/tests/unified/*.json`) | **66 / 66 (100%)** | **0** |
+| **Transactions** (`source/transactions/tests/unified/*.json`) | **144 / 151 (95.4%)** | **7** (4 MongoDB 8.2+ backpressure + 3 secondary read-pref error tests) |
+| **GridFS** (`source/gridfs/tests/*.json`) | **30 / 33 (90.9%)** | **3** |
+| **Connection String + URI Options** | **354 / 360 (98.3%)** | **6** (upstream `libmongoc2` 2.2.2 parser quirks) |
 
 ```sh
 avant compile tools/spec_cli.av /tmp/avant_mongo_spec_cli --release
 python3 tools/run_spec_tests.py --suite all
-python3 tools/run_crud_spec.py --uri "mongodb://127.0.0.1:27017/?replicaSet=rs0"
+python3 tools/run_unified_spec.py --suite all --uri "mongodb://127.0.0.1:27017/?replicaSet=rs0"
 ```
 
 ## License

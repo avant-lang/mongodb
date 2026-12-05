@@ -25,6 +25,10 @@ struct Req {
   pub pipeline: String = ""
   pub requests: String = ""
   pub opts: String = ""
+  pub filename: String = ""
+  pub session: String = ""
+  pub bucket: String = ""
+  pub stream: String = ""
 }
 
 struct Resp {
@@ -50,6 +54,9 @@ fn err_resp(e: mongo.MongoError): String {
 fn main {
   clients = Hash(String, mongo.Client).new()
   colls = Hash(String, mongo.Collection).new()
+  sessions = Hash(String, mongo.Session).new()
+  buckets = Hash(String, mongo.GridFSBucket).new()
+  streams = Hash(String, mongo.ChangeStream).new()
 
   while true {
     if line = read_line() {
@@ -300,6 +307,16 @@ fn main {
           } else {
             puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
           }
+        } else if op == "count_legacy" {
+          if coll = colls.get(req.coll) {
+            if r = coll.count(req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
         } else if op == "aggregate" {
           if coll = colls.get(req.coll) {
             if r = coll.aggregate(req.pipeline, req.opts) {
@@ -329,6 +346,165 @@ fn main {
           } else {
             puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
           }
+        } else if op == "client_bulk_write" {
+          if c = clients.get(req.client) {
+            if r = c.bulk_write(req.requests, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "start_session" {
+          if c = clients.get(req.client) {
+            if s = c.start_session() {
+              sessions[req.id] = s
+              puts(ok_int_resp(s.id()))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "start_transaction" {
+          if s = sessions.get(req.session) {
+            switch s.start_transaction(req.opts) {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("ok")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown session" }))
+          }
+        } else if op == "commit_transaction" {
+          if s = sessions.get(req.session) {
+            switch s.commit_transaction() {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("ok")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown session" }))
+          }
+        } else if op == "abort_transaction" {
+          if s = sessions.get(req.session) {
+            switch s.abort_transaction() {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("ok")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown session" }))
+          }
+        } else if op == "close_session" {
+          if s = sessions.get(req.id) {
+            s.close()
+            sessions.delete(req.id)
+          }
+          puts(ok_resp("closed"))
+        } else if op == "gridfs_bucket" {
+          if c = clients.get(req.client) {
+            if b = c.gridfs_bucket(req.db, req.opts) {
+              buckets[req.id] = b
+              puts(ok_resp("ok"))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "gridfs_upload_hex" {
+          if b = buckets.get(req.bucket) {
+            if r = b.upload_hex(req.filename, req.hex, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown bucket" }))
+          }
+        } else if op == "gridfs_download_hex" {
+          if b = buckets.get(req.bucket) {
+            if r = b.download_hex(req.doc) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown bucket" }))
+          }
+        } else if op == "gridfs_delete" {
+          if b = buckets.get(req.bucket) {
+            switch b.delete_by_id(req.doc) {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("deleted")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown bucket" }))
+          }
+        } else if op == "gridfs_find" {
+          if b = buckets.get(req.bucket) {
+            if r = b.find(req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown bucket" }))
+          }
+        } else if op == "close_bucket" {
+          if b = buckets.get(req.id) {
+            b.close()
+            buckets.delete(req.id)
+          }
+          puts(ok_resp("closed"))
+        } else if op == "watch_coll" {
+          if coll = colls.get(req.coll) {
+            if cs = coll.watch(req.pipeline, req.opts) {
+              streams[req.id] = cs
+              puts(ok_resp("ok"))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "watch_db" {
+          if c = clients.get(req.client) {
+            if cs = c.database_watch(req.db, req.pipeline, req.opts) {
+              streams[req.id] = cs
+              puts(ok_resp("ok"))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "watch_client" {
+          if c = clients.get(req.client) {
+            if cs = c.watch(req.pipeline, req.opts) {
+              streams[req.id] = cs
+              puts(ok_resp("ok"))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "cs_next" {
+          if cs = streams.get(req.stream) {
+            switch cs.next() {
+              case s: String { puts(ok_resp(s)) }
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown change stream" }))
+          }
+        } else if op == "close_stream" {
+          if cs = streams.get(req.id) {
+            cs.close()
+            streams.delete(req.id)
+          }
+          puts(ok_resp("closed"))
         } else {
           puts(err_resp(mongo.MongoError { msg: "unknown op: " + op }))
         }

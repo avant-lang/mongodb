@@ -144,7 +144,9 @@ fn build_hello_doc: Bytes {
   bson_f_i32(f, "maxMessageSizeBytes", 48000000)
   bson_f_i32(f, "maxWriteBatchSize", 100000)
   bson_f_i32(f, "minWireVersion", 0)
-  bson_f_i32(f, "maxWireVersion", 21)
+  bson_f_i32(f, "maxWireVersion", 25)
+  bson_f_i32(f, "logicalSessionTimeoutMinutes", 30)
+  bson_f_str(f, "setName", "rs0")
   bson_f_bool(f, "readOnly", false)
   bson_f_double(f, "ok", 1.0)
   bson_doc(f)
@@ -228,12 +230,38 @@ fn serve_mongo(conn: net.TcpConn) {
             d = Buf.new()
             bson_f_str(d, "name", "Ada")
             bson_f_i32(d, "age", 36)
+            bson_f_i64(d, "length", 0)
+            bson_f_i32(d, "chunkSize", 261120)
             send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
           } else if cmd == "aggregate" {
+            tok = Buf.new()
+            bson_f_str(tok, "_data", "tok1")
             d = Buf.new()
+            bson_f_doc(d, "_id", bson_doc(tok))
             bson_f_i64(d, "n", 2)
             bson_f_str(d, "group", "admins")
             send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
+          } else if cmd == "bulkWrite" {
+            cur = Buf.new()
+            bson_f_i64(cur, "id", 0)
+            bson_f_str(cur, "ns", "admin.$cmd.bulkWrite")
+            bson_f_arr(cur, "firstBatch", bson_doc(Buf.new()))
+            f = Buf.new()
+            bson_f_doc(f, "cursor", bson_doc(cur))
+            bson_f_i32(f, "nInserted", 1)
+            bson_f_i32(f, "nMatched", 0)
+            bson_f_i32(f, "nModified", 0)
+            bson_f_i32(f, "nUpserted", 0)
+            bson_f_i32(f, "nDeleted", 0)
+            bson_f_i32(f, "nErrors", 0)
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "commitTransaction" || cmd == "abortTransaction" || cmd == "createIndexes" || cmd == "endSessions" {
+            f = Buf.new()
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "listIndexes" {
+            send_op_msg(conn, req_id, build_cursor_reply("app.fs.files", []))
           } else if cmd == "drop" {
             f = Buf.new()
             bson_f_str(f, "ns", "app.users")
@@ -520,6 +548,51 @@ fn main {
             t.check(e.message().size > 0, "distinct bad json err")
           }
 
+          if r = coll.count("{}") {
+            t.check(r.contains("3"), "count ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.count("{bad") {
+            t.check(false, "count bad json")
+          } else e {
+            t.check(e.message().size > 0, "count bad json err")
+          }
+
+          // ChangeStream on collection (success + bad json + next + resume_token + closed)
+          if cs = coll.watch("{\"pipeline\": []}") {
+            t.check(!cs.is_closed(), "cs open")
+            switch cs.next() {
+              case ev: String { t.check(ev.contains("admins"), "cs next event") }
+              else { t.check(false, "cs next expected event") }
+            }
+            switch cs.next() {
+              case String { t.check(false, "cs second next expected nil") }
+              case e: mongo.MongoError { t.check(false, e.message()) }
+              else { t.check(true, "cs next nil ok") }
+            }
+            if tok = cs.resume_token() {
+              t.check(tok.size > 0, "cs resume_token ok")
+            } else {
+              t.check(true, "cs resume_token nil")
+            }
+            cs.close()
+            cs.close()
+            t.check(cs.is_closed(), "cs closed")
+            t.check((cs.resume_token() ?? "NONE") == "NONE", "closed cs resume_token nil")
+            switch cs.next() {
+              case e: mongo.MongoError { t.check(e.message() == "change stream closed", "closed cs next") }
+              else { t.check(false, "closed cs next expected error") }
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.watch("{bad") {
+            t.check(false, "coll watch bad json")
+          } else e {
+            t.check(e.message().size > 0, "coll watch bad json err")
+          }
+
           if r = coll.aggregate("{\"pipeline\": [{\"$match\": {}}]}") {
             t.check(r.contains("admins"), "aggregate ok")
           } else e {
@@ -562,12 +635,92 @@ fn main {
           if _ = coll.count_documents("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed count") }
           if _ = coll.estimated_document_count() { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed est_count") }
           if _ = coll.distinct("k") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed distinct") }
+          if _ = coll.count() { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed count_legacy") }
+          if _ = coll.watch() { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed coll watch") }
           if _ = coll.aggregate("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed aggregate") }
           if _ = coll.bulk_write("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed bulk_write") }
           t.check(err_msg(coll.drop()) == "collection closed", "closed drop")
         } else e {
           t.check(false, e.message())
         }
+
+        // Wave 2 Client methods: Session, ChangeStream (client & db), GridFSBucket, client.bulk_write
+        if s = c.start_session() {
+          t.check(!s.is_closed() && s.id() > 0, "session open")
+          t.check(err_msg(s.commit_transaction()).size > 0, "commit without tx errors")
+          t.check(is_ok(s.start_transaction()), "start_tx ok")
+          t.check(err_msg(s.start_transaction("{bad")).size > 0, "start_tx bad opts")
+          t.check(is_ok(s.abort_transaction()), "abort_tx ok")
+          t.check(err_msg(s.abort_transaction()).size > 0, "double abort_tx error")
+          t.check(is_ok(s.start_transaction()), "start_tx 2 ok")
+          t.check(is_ok(s.commit_transaction()), "commit_tx ok")
+          s.close()
+          s.close()
+          t.check(s.is_closed() && s.id() == 0, "session closed")
+          t.check(err_msg(s.start_transaction()) == "session closed", "closed start_tx")
+          t.check(err_msg(s.commit_transaction()) == "session closed", "closed commit_tx")
+          t.check(err_msg(s.abort_transaction()) == "session closed", "closed abort_tx")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        if cs1 = c.watch() {
+          cs1.close()
+          t.check(cs1.is_closed(), "client watch ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.watch("{bad") { t.check(false, "client watch bad") } else e { t.check(e.message().size > 0, "client watch bad err") }
+
+        if cs2 = c.database_watch("app") {
+          cs2.close()
+          t.check(cs2.is_closed(), "db watch ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.database_watch("app", "{bad") { t.check(false, "db watch bad") } else e { t.check(e.message().size > 0, "db watch bad err") }
+
+        if b = c.gridfs_bucket("app") {
+          t.check(!b.is_closed(), "bucket open")
+          if fid = b.upload_hex("a.txt", "4869") {
+            t.check(fid.contains("_id"), "gridfs upload ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if dl = b.download_hex("{\"_id\": 1}") {
+            t.check(dl.size == 0, "gridfs download ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = b.upload_hex("a.txt", "ZZ") { t.check(false, "bad hex") } else e { t.check(e.message().size > 0, "gridfs upload bad hex") }
+          if _ = b.download_hex("{bad") { t.check(false, "bad id") } else e { t.check(e.message().size > 0, "gridfs download bad id") }
+          if _ = b.download_hex("{\"_id\": {\"$ne\": 1}}") { t.check(false, "op id") } else e { t.check(e.message().size > 0, "gridfs download op id") }
+          t.check(err_msg(b.delete_by_id("{bad")).size > 0, "gridfs delete bad id")
+          t.check(is_ok(b.delete_by_id("{\"_id\": 1}")), "gridfs delete ok")
+          if f = b.find("{}") {
+            t.check(f.contains("Ada"), "gridfs find ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = b.find("{bad") { t.check(false, "bad filter") } else e { t.check(e.message().size > 0, "gridfs find bad") }
+          b.close()
+          b.close()
+          t.check(b.is_closed(), "bucket closed")
+          if _ = b.upload_hex("a", "00") { t.check(false, "closed") } else e { t.check(e.message() == "bucket closed", "closed upload") }
+          if _ = b.download_hex("{}") { t.check(false, "closed") } else e { t.check(e.message() == "bucket closed", "closed download") }
+          t.check(err_msg(b.delete_by_id("{}")) == "bucket closed", "closed delete")
+          if _ = b.find("{}") { t.check(false, "closed") } else e { t.check(e.message() == "bucket closed", "closed gridfs find") }
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.gridfs_bucket("app", "{bad") { t.check(false, "bad bucket opts") } else e { t.check(e.message().size > 0, "bad bucket opts err") }
+
+        if r = c.bulk_write("{\"models\": [{\"insertOne\": {\"namespace\": \"app.users\", \"document\": {\"x\": 1}}}]}") {
+          t.check(r.contains("insertedCount"), "client bulk_write ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.bulk_write("{bad") { t.check(false, "bad cbw") } else e { t.check(e.message().size > 0, "bad cbw err") }
 
         // Closed client error branches
         c.close()
@@ -577,6 +730,11 @@ fn main {
         if _ = c.collection("app", "users") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed collection") }
         if _ = c.run_command("admin", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed run_command") }
         if _ = c.database_aggregate("app", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed db_aggregate") }
+        if _ = c.start_session() { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed start_session") }
+        if _ = c.watch() { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed client watch") }
+        if _ = c.database_watch("app") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed db watch") }
+        if _ = c.gridfs_bucket("app") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed gridfs_bucket") }
+        if _ = c.bulk_write("{}") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed client bulk_write") }
       } else e {
         t.check(false, e.message())
       }
@@ -590,6 +748,11 @@ fn main {
       }
       if bad_c = mongo.connect("mongodb://127.0.0.1:1/?directConnection=true&serverSelectionTimeoutMS=100") {
         defer bad_c.close()
+        if _ = bad_c.start_session() {
+          t.check(false, "start_session unreachable expected error")
+        } else e {
+          t.check(e.message().size > 0, "start_session unreachable error")
+        }
         if bad_coll = bad_c.collection("app", "users") {
           defer bad_coll.close()
           t.check(err_msg(bad_coll.drop()).size > 0, "drop unreachable error")
