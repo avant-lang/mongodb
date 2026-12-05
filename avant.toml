@@ -1,0 +1,11 @@
+[package]
+name = "mongo"
+version = "0.1.0"
+
+[c]
+sources = ["c/avant_mongo_shim.c"]
+pkg = ["mongoc2", "bson2"]
+
+[coverage]
+include = ["."]
+exclude = ["tests"]

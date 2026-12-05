@@ -1,0 +1,486 @@
+import mongo
+import std.net
+import std.sync
+import std.testing
+
+fn is_ok(r: Void | mongo.MongoError): Bool {
+  switch r {
+    case mongo.MongoError { false }
+    else { true }
+  }
+}
+
+fn err_msg(r: Void | mongo.MongoError): String {
+  switch r {
+    case e: mongo.MongoError { e.message() }
+    else { "" }
+  }
+}
+
+// Minimal BSON builder helpers for our in-process MongoDB Wire Protocol server.
+fn bson_doc(fields: Buf): Bytes {
+  out = Buf.new()
+  total = fields.size + 5
+  out.push_i32_le(total)
+  out.push_bytes(fields.to_bytes())
+  out.push_byte(0)
+  out.to_bytes()
+}
+
+fn bson_f_double(b: Buf, key: String, v: Float64) {
+  b.push_byte(1)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_f64_le(v)
+}
+
+fn bson_f_str(b: Buf, key: String, v: String) {
+  b.push_byte(2)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_i32_le(v.size + 1)
+  b.push_str(v)
+  b.push_byte(0)
+}
+
+fn bson_f_doc(b: Buf, key: String, sub: Bytes) {
+  b.push_byte(3)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_bytes(sub)
+}
+
+fn bson_f_arr(b: Buf, key: String, sub: Bytes) {
+  b.push_byte(4)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_bytes(sub)
+}
+
+fn bson_f_bool(b: Buf, key: String, v: Bool) {
+  b.push_byte(8)
+  b.push_str(key)
+  b.push_byte(0)
+  if v {
+    b.push_byte(1)
+  } else {
+    b.push_byte(0)
+  }
+}
+
+fn bson_f_i32(b: Buf, key: String, v: Int) {
+  b.push_byte(16)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_i32_le(v)
+}
+
+fn bson_f_i64(b: Buf, key: String, v: Int) {
+  b.push_byte(18)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_i64_le(v)
+}
+
+fn read_exact(conn: net.TcpConn, n: Int): Bytes? {
+  buf = Buf.new()
+  while buf.size < n {
+    if got = conn.read_into(buf, n - buf.size) {
+      if got == 0 {
+        return nil
+      }
+    } else _ {
+      return nil
+    }
+  }
+  buf.to_bytes()
+}
+
+// Extract the first BSON field name from a BSON document starting at `off`.
+fn first_bson_key(msg: Bytes, off: Int): String {
+  pos = off + 5
+  end = pos
+  while end < msg.size && msg[end] != 0 {
+    end += 1
+  }
+  if end > pos {
+    return msg.slice(pos, end).to_s()
+  }
+  ""
+}
+
+fn send_op_reply(conn: net.TcpConn, req_id: Int, doc: Bytes) {
+  out = Buf.new()
+  total = 16 + 20 + doc.size
+  out.push_i32_le(total)
+  out.push_i32_le(req_id + 1000)
+  out.push_i32_le(req_id)
+  out.push_i32_le(1)
+  // OP_REPLY fields: flags(4), cursorID(8), startingFrom(4), numberReturned(4)
+  out.push_i32_le(0)
+  out.push_i64_le(0)
+  out.push_i32_le(0)
+  out.push_i32_le(1)
+  out.push_bytes(doc)
+  _ = conn.write(out.to_bytes())
+}
+
+fn send_op_msg(conn: net.TcpConn, req_id: Int, doc: Bytes) {
+  out = Buf.new()
+  total = 16 + 4 + 1 + doc.size
+  out.push_i32_le(total)
+  out.push_i32_le(req_id + 1000)
+  out.push_i32_le(req_id)
+  out.push_i32_le(2013)
+  out.push_i32_le(0)
+  out.push_byte(0)
+  out.push_bytes(doc)
+  _ = conn.write(out.to_bytes())
+}
+
+fn build_hello_doc: Bytes {
+  f = Buf.new()
+  bson_f_bool(f, "isWritablePrimary", true)
+  bson_f_bool(f, "ismaster", true)
+  bson_f_i32(f, "maxBsonObjectSize", 16777216)
+  bson_f_i32(f, "maxMessageSizeBytes", 48000000)
+  bson_f_i32(f, "maxWriteBatchSize", 100000)
+  bson_f_i32(f, "minWireVersion", 0)
+  bson_f_i32(f, "maxWireVersion", 21)
+  bson_f_bool(f, "readOnly", false)
+  bson_f_double(f, "ok", 1.0)
+  bson_doc(f)
+}
+
+fn build_cursor_reply(ns: String, docs: Array(Bytes)): Bytes {
+  arr_f = Buf.new()
+  for i in 0..docs.size {
+    bson_f_doc(arr_f, "${i}", docs[i])
+  }
+  arr_b = bson_doc(arr_f)
+  cur_f = Buf.new()
+  bson_f_i64(cur_f, "id", 0)
+  bson_f_str(cur_f, "ns", ns)
+  bson_f_arr(cur_f, "firstBatch", arr_b)
+  cur_b = bson_doc(cur_f)
+  top = Buf.new()
+  bson_f_doc(top, "cursor", cur_b)
+  bson_f_double(top, "ok", 1.0)
+  bson_doc(top)
+}
+
+fn serve_mongo(conn: net.TcpConn) {
+  defer conn.close()
+  while true {
+    if hdr = read_exact(conn, 16) {
+      msg_len = hdr.read_i32_le(0)
+      req_id = hdr.read_i32_le(4)
+      opcode = hdr.read_i32_le(12)
+      body_len = msg_len - 16
+      if body_len <= 0 {
+        break
+      }
+      if body = read_exact(conn, body_len) {
+        if opcode == 2004 {
+          // OP_QUERY (initial hello/isMaster handshake)
+          send_op_reply(conn, req_id, build_hello_doc())
+        } else if opcode == 2013 {
+          // OP_MSG: flags(4) + kind(1) + bson doc
+          cmd = first_bson_key(body, 5)
+          if cmd == "hello" || cmd == "isMaster" || cmd == "ismaster" {
+            send_op_msg(conn, req_id, build_hello_doc())
+          } else if cmd == "ping" {
+            f = Buf.new()
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "insert" {
+            f = Buf.new()
+            bson_f_i32(f, "n", 1)
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "update" {
+            f = Buf.new()
+            bson_f_i32(f, "n", 1)
+            bson_f_i32(f, "nModified", 1)
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "delete" {
+            f = Buf.new()
+            bson_f_i32(f, "n", 1)
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "find" {
+            d = Buf.new()
+            bson_f_str(d, "name", "Ada")
+            bson_f_i32(d, "age", 36)
+            send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
+          } else if cmd == "aggregate" {
+            // Handles both count_documents (returns {n: 2}) and aggregate
+            d = Buf.new()
+            bson_f_i64(d, "n", 2)
+            bson_f_str(d, "group", "admins")
+            send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
+          } else if cmd == "drop" {
+            f = Buf.new()
+            bson_f_str(f, "ns", "app.users")
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else {
+            f = Buf.new()
+            bson_f_double(f, "ok", 0.0)
+            bson_f_str(f, "errmsg", "unknown command: " + cmd)
+            bson_f_i32(f, "code", 59)
+            send_op_msg(conn, req_id, bson_doc(f))
+          }
+        }
+      } else {
+        break
+      }
+    } else {
+      break
+    }
+  }
+}
+
+fn main {
+  t = testing.Test.new()
+  port_ch = sync.Channel(Int).new(1)
+  stop_ch = sync.Channel(Int).new(1)
+  server = spawn {
+    if listener = net.TcpListener.listen("127.0.0.1", 0) {
+      port_ch.send(listener.port())
+      if conn = listener.accept() {
+        serve_mongo(conn)
+      }
+      _ = stop_ch.recv()
+      listener.close()
+    } else _ {
+      port_ch.send(0)
+    }
+    0
+  }
+  port = port_ch.recv() ?? 0
+
+  if port > 0 {
+    uri = "mongodb://127.0.0.1:${port}/?directConnection=true&serverSelectionTimeoutMS=2000"
+
+    t.test("connect, ping, CRUD, count, aggregate, drop, and error paths", () {
+      if c = mongo.connect(uri) {
+        t.check(!c.is_closed(), "client open")
+        t.check(is_ok(c.ping()), "ping ok")
+        if res = c.run_command("admin", "{\"ping\": 1}") {
+          t.check(res.contains("ok"), "run_command ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.run_command("admin", "{\"bogus\": 1}") {
+          t.check(false, "bogus command should fail")
+        } else e {
+          t.check(e.message().size > 0 && "${e}".size > 0, "bogus command error")
+        }
+
+        if coll = c.collection("app", "users") {
+          t.check(!coll.is_closed(), "coll open")
+
+          if r = coll.insert_one("{\"name\": \"Ada\"}") {
+            t.check(r.contains("insertedCount"), "insert_one ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.insert_one("{bad json") {
+            t.check(false, "insert_one bad json")
+          } else e {
+            t.check(e.message().size > 0, "insert_one bad json err")
+          }
+
+          if r = coll.find("{}") {
+            t.check(r.contains("Ada"), "find ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if r = coll.find_one("{\"name\": \"Ada\"}") {
+            t.check(r.contains("Ada"), "find_one ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.find("{bad") {
+            t.check(false, "find bad json")
+          } else e {
+            t.check(e.message().size > 0, "find bad json err")
+          }
+
+          if r = coll.update_one("{\"name\": \"Ada\"}", "{\"$set\": {\"age\": 37}}") {
+            t.check(r.contains("modifiedCount"), "update_one ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.update_one("{bad", "{}") {
+            t.check(false, "update_one bad json")
+          } else e {
+            t.check(e.message().size > 0, "update_one bad json err")
+          }
+
+          if r = coll.update_many("{}", "{\"$set\": {\"active\": true}}") {
+            t.check(r.contains("modifiedCount"), "update_many ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.update_many("{bad", "{}") {
+            t.check(false, "update_many bad json")
+          } else e {
+            t.check(e.message().size > 0, "update_many bad json err")
+          }
+
+          if r = coll.replace_one("{\"name\": \"Ada\"}", "{\"name\": \"Ada\", \"age\": 38}") {
+            t.check(r.contains("modifiedCount"), "replace_one ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.replace_one("{bad", "{}") {
+            t.check(false, "replace_one bad json")
+          } else e {
+            t.check(e.message().size > 0, "replace_one bad json err")
+          }
+
+          if r = coll.delete_one("{\"name\": \"Ada\"}") {
+            t.check(r.contains("deletedCount"), "delete_one ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.delete_one("{bad") {
+            t.check(false, "delete_one bad json")
+          } else e {
+            t.check(e.message().size > 0, "delete_one bad json err")
+          }
+
+          if r = coll.delete_many("{}") {
+            t.check(r.contains("deletedCount"), "delete_many ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.delete_many("{bad") {
+            t.check(false, "delete_many bad json")
+          } else e {
+            t.check(e.message().size > 0, "delete_many bad json err")
+          }
+
+          if n = coll.count_documents("{}") {
+            t.check(n == 2, "count_documents ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.count_documents("{bad") {
+            t.check(false, "count_documents bad json")
+          } else e {
+            t.check(e.message().size > 0, "count_documents bad json err")
+          }
+
+          if r = coll.aggregate("{\"pipeline\": [{\"$match\": {}}]}") {
+            t.check(r.contains("admins"), "aggregate ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.aggregate("{bad") {
+            t.check(false, "aggregate bad json")
+          } else e {
+            t.check(e.message().size > 0, "aggregate bad json err")
+          }
+
+          t.check(is_ok(coll.drop()), "drop ok")
+
+          // Close collection & test all closed-handle branches
+          coll.close()
+          coll.close()
+          t.check(coll.is_closed(), "coll closed")
+          if _ = coll.insert_one("{}") {
+            t.check(false, "closed insert_one")
+          } else e {
+            t.check(e.message() == "collection closed", "closed insert_one msg")
+          }
+          if _ = coll.find("{}") {
+            t.check(false, "closed find")
+          } else e {
+            t.check(e.message() == "collection closed", "closed find msg")
+          }
+          if _ = coll.update_one("{}", "{}") {
+            t.check(false, "closed update_one")
+          } else e {
+            t.check(e.message() == "collection closed", "closed update_one msg")
+          }
+          if _ = coll.update_many("{}", "{}") {
+            t.check(false, "closed update_many")
+          } else e {
+            t.check(e.message() == "collection closed", "closed update_many msg")
+          }
+          if _ = coll.replace_one("{}", "{}") {
+            t.check(false, "closed replace_one")
+          } else e {
+            t.check(e.message() == "collection closed", "closed replace_one msg")
+          }
+          if _ = coll.delete_one("{}") {
+            t.check(false, "closed delete_one")
+          } else e {
+            t.check(e.message() == "collection closed", "closed delete_one msg")
+          }
+          if _ = coll.delete_many("{}") {
+            t.check(false, "closed delete_many")
+          } else e {
+            t.check(e.message() == "collection closed", "closed delete_many msg")
+          }
+          if _ = coll.count_documents("{}") {
+            t.check(false, "closed count")
+          } else e {
+            t.check(e.message() == "collection closed", "closed count msg")
+          }
+          if _ = coll.aggregate("{}") {
+            t.check(false, "closed aggregate")
+          } else e {
+            t.check(e.message() == "collection closed", "closed aggregate msg")
+          }
+          t.check(err_msg(coll.drop()) == "collection closed", "closed drop msg")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Close client & test all closed-handle branches
+        c.close()
+        c.close()
+        t.check(c.is_closed(), "client closed")
+        if _ = c.collection("app", "users") {
+          t.check(false, "closed collection")
+        } else e {
+          t.check(e.message() == "client closed", "closed collection msg")
+        }
+        if _ = c.run_command("admin", "{}") {
+          t.check(false, "closed run_command")
+        } else e {
+          t.check(e.message() == "client closed", "closed run_command msg")
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Drop error against unreachable server
+      if bad_c = mongo.connect("mongodb://127.0.0.1:1/?directConnection=true&serverSelectionTimeoutMS=100") {
+        defer bad_c.close()
+        if bad_coll = bad_c.collection("app", "users") {
+          defer bad_coll.close()
+          t.check(err_msg(bad_coll.drop()).size > 0, "drop unreachable error")
+        }
+      }
+
+      // Invalid URI error
+      if _ = mongo.connect("not-a-valid-uri") {
+        t.check(false, "invalid uri expected")
+      } else e {
+        t.check(e.message().size > 0, "invalid uri error msg")
+      }
+      nil
+    })
+
+    stop_ch.send(1)
+  } else {
+    t.check(false, "server failed to bind")
+  }
+  t.finish()
+}
