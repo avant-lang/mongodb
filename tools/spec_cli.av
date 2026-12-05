@@ -1,0 +1,342 @@
+// Line-delimited JSON bridge exposing every avant-mongo API for the official
+// mongodb/specifications test suite runner (BSON Corpus, Connection String,
+// URI Options, and Unified CRUD).
+
+import mongo
+import std.json
+
+struct Req {
+  pub op: String
+  pub hex: String = ""
+  pub json: String = ""
+  pub uri: String = ""
+  pub id: String = ""
+  pub apm: Bool = false
+  pub client: String = ""
+  pub db: String = ""
+  pub coll: String = ""
+  pub cmd: String = ""
+  pub doc: String = ""
+  pub docs: String = ""
+  pub filter: String = ""
+  pub update: String = ""
+  pub replacement: String = ""
+  pub field: String = ""
+  pub pipeline: String = ""
+  pub requests: String = ""
+  pub opts: String = ""
+}
+
+struct Resp {
+  pub ok: Bool
+  pub result: String
+  pub int_result: Int
+  pub error: String
+  pub reply: String
+}
+
+fn ok_resp(val: String): String {
+  json.encode(Resp { ok: true, result: val, int_result: 0, error: "", reply: "" })
+}
+
+fn ok_int_resp(val: Int): String {
+  json.encode(Resp { ok: true, result: "", int_result: val, error: "", reply: "" })
+}
+
+fn err_resp(e: mongo.MongoError): String {
+  json.encode(Resp { ok: false, result: "", int_result: 0, error: e.message(), reply: mongo.last_error_reply() })
+}
+
+fn main {
+  clients = Hash(String, mongo.Client).new()
+  colls = Hash(String, mongo.Collection).new()
+
+  while true {
+    if line = read_line() {
+      raw = line.strip()
+      if raw.size == 0 {
+        continue
+      }
+      if req = json.decode(raw, Req) {
+        op = req.op
+        if op == "quit" {
+          break
+        } else if op == "bson_hex_to_canonical" {
+          if r = mongo.bson_hex_to_canonical(req.hex) {
+            puts(ok_resp(r))
+          } else e {
+            puts(err_resp(e))
+          }
+        } else if op == "bson_hex_to_relaxed" {
+          if r = mongo.bson_hex_to_relaxed(req.hex) {
+            puts(ok_resp(r))
+          } else e {
+            puts(err_resp(e))
+          }
+        } else if op == "bson_extjson_to_hex" {
+          if r = mongo.bson_extjson_to_hex(req.json) {
+            puts(ok_resp(r))
+          } else e {
+            puts(err_resp(e))
+          }
+        } else if op == "parse_uri" {
+          if r = mongo.parse_uri(req.uri) {
+            puts(ok_resp(r))
+          } else e {
+            puts(err_resp(e))
+          }
+        } else if op == "connect" {
+          if old = clients.get(req.id) {
+            old.close()
+          }
+          if req.apm {
+            if c = mongo.connect_with_apm(req.uri) {
+              clients[req.id] = c
+              puts(ok_resp("connected"))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            if c = mongo.connect(req.uri) {
+              clients[req.id] = c
+              puts(ok_resp("connected"))
+            } else e {
+              puts(err_resp(e))
+            }
+          }
+        } else if op == "close_client" {
+          if c = clients.get(req.id) {
+            c.close()
+            clients.delete(req.id)
+          }
+          puts(ok_resp("closed"))
+        } else if op == "take_events" {
+          if c = clients.get(req.id) {
+            if ev = c.take_events() {
+              puts(ok_resp(ev))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(ok_resp("[]"))
+          }
+        } else if op == "get_collection" {
+          if old = colls.get(req.id) {
+            old.close()
+          }
+          if c = clients.get(req.client) {
+            if coll = c.collection(req.db, req.coll, req.opts) {
+              colls[req.id] = coll
+              puts(ok_resp("ok"))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "close_collection" {
+          if coll = colls.get(req.id) {
+            coll.close()
+            colls.delete(req.id)
+          }
+          puts(ok_resp("closed"))
+        } else if op == "run_command" {
+          if c = clients.get(req.client) {
+            if r = c.run_command(req.db, req.cmd) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "db_aggregate" {
+          if c = clients.get(req.client) {
+            if r = c.database_aggregate(req.db, req.pipeline, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "insert_one" {
+          if coll = colls.get(req.coll) {
+            if r = coll.insert_one(req.doc, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "insert_many" {
+          if coll = colls.get(req.coll) {
+            if r = coll.insert_many(req.docs, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "find" {
+          if coll = colls.get(req.coll) {
+            if r = coll.find(req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "find_one_and_delete" {
+          if coll = colls.get(req.coll) {
+            if r = coll.find_one_and_delete(req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "find_one_and_replace" {
+          if coll = colls.get(req.coll) {
+            if r = coll.find_one_and_replace(req.filter, req.replacement, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "find_one_and_update" {
+          if coll = colls.get(req.coll) {
+            if r = coll.find_one_and_update(req.filter, req.update, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "update_one" {
+          if coll = colls.get(req.coll) {
+            if r = coll.update_one(req.filter, req.update, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "update_many" {
+          if coll = colls.get(req.coll) {
+            if r = coll.update_many(req.filter, req.update, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "replace_one" {
+          if coll = colls.get(req.coll) {
+            if r = coll.replace_one(req.filter, req.replacement, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "delete_one" {
+          if coll = colls.get(req.coll) {
+            if r = coll.delete_one(req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "delete_many" {
+          if coll = colls.get(req.coll) {
+            if r = coll.delete_many(req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "count_documents" {
+          if coll = colls.get(req.coll) {
+            if n = coll.count_documents(req.filter, req.opts) {
+              puts(ok_int_resp(n))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "estimated_document_count" {
+          if coll = colls.get(req.coll) {
+            if n = coll.estimated_document_count(req.opts) {
+              puts(ok_int_resp(n))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "distinct" {
+          if coll = colls.get(req.coll) {
+            if r = coll.distinct(req.field, req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "aggregate" {
+          if coll = colls.get(req.coll) {
+            if r = coll.aggregate(req.pipeline, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "bulk_write" {
+          if coll = colls.get(req.coll) {
+            if r = coll.bulk_write(req.requests, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "drop" {
+          if coll = colls.get(req.coll) {
+            switch coll.drop(req.opts) {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("dropped")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else {
+          puts(err_resp(mongo.MongoError { msg: "unknown op: " + op }))
+        }
+      } else _ {
+        puts(err_resp(mongo.MongoError { msg: "invalid json request" }))
+      }
+    } else {
+      break
+    }
+  }
+}

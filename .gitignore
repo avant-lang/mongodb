@@ -1,3 +1,5 @@
 deps/
+spec/
+coverage/
 *.o
 *.out

@@ -96,7 +96,6 @@ fn read_exact(conn: net.TcpConn, n: Int): Bytes? {
   buf.to_bytes()
 }
 
-// Extract the first BSON field name from a BSON document starting at `off`.
 fn first_bson_key(msg: Bytes, off: Int): String {
   pos = off + 5
   end = pos
@@ -116,7 +115,6 @@ fn send_op_reply(conn: net.TcpConn, req_id: Int, doc: Bytes) {
   out.push_i32_le(req_id + 1000)
   out.push_i32_le(req_id)
   out.push_i32_le(1)
-  // OP_REPLY fields: flags(4), cursorID(8), startingFrom(4), numberReturned(4)
   out.push_i32_le(0)
   out.push_i64_le(0)
   out.push_i32_le(0)
@@ -182,10 +180,8 @@ fn serve_mongo(conn: net.TcpConn) {
       }
       if body = read_exact(conn, body_len) {
         if opcode == 2004 {
-          // OP_QUERY (initial hello/isMaster handshake)
           send_op_reply(conn, req_id, build_hello_doc())
         } else if opcode == 2013 {
-          // OP_MSG: flags(4) + kind(1) + bson doc
           cmd = first_bson_key(body, 5)
           if cmd == "hello" || cmd == "isMaster" || cmd == "ismaster" {
             send_op_msg(conn, req_id, build_hello_doc())
@@ -209,13 +205,31 @@ fn serve_mongo(conn: net.TcpConn) {
             bson_f_i32(f, "n", 1)
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "findAndModify" {
+            val = Buf.new()
+            bson_f_str(val, "name", "Ada")
+            f = Buf.new()
+            bson_f_doc(f, "value", bson_doc(val))
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "count" {
+            f = Buf.new()
+            bson_f_i32(f, "n", 3)
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
+          } else if cmd == "distinct" {
+            arr_f = Buf.new()
+            bson_f_str(arr_f, "0", "admin")
+            f = Buf.new()
+            bson_f_arr(f, "values", bson_doc(arr_f))
+            bson_f_double(f, "ok", 1.0)
+            send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "find" {
             d = Buf.new()
             bson_f_str(d, "name", "Ada")
             bson_f_i32(d, "age", 36)
             send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
           } else if cmd == "aggregate" {
-            // Handles both count_documents (returns {n: 2}) and aggregate
             d = Buf.new()
             bson_f_i64(d, "n", 2)
             bson_f_str(d, "group", "admins")
@@ -244,13 +258,63 @@ fn serve_mongo(conn: net.TcpConn) {
 
 fn main {
   t = testing.Test.new()
+
+  t.test("BSON Corpus helpers and URI parser", () {
+    if cj = mongo.bson_hex_to_canonical("0C0000001069002A00000000") {
+      t.check(cj.contains("$numberInt"), "bson_hex_to_canonical ok")
+    } else e {
+      t.check(false, e.message())
+    }
+    if _ = mongo.bson_hex_to_canonical("00") {
+      t.check(false, "bad bson canonical expected error")
+    } else e {
+      t.check(e.message().size > 0, "bad bson canonical error")
+    }
+
+    if rj = mongo.bson_hex_to_relaxed("0C0000001069002A00000000") {
+      t.check(rj.contains("42"), "bson_hex_to_relaxed ok")
+    } else e {
+      t.check(false, e.message())
+    }
+    if _ = mongo.bson_hex_to_relaxed("ZZ") {
+      t.check(false, "bad bson relaxed expected error")
+    } else e {
+      t.check(e.message().size > 0, "bad bson relaxed error")
+    }
+
+    if hex = mongo.bson_extjson_to_hex("{\"i\": {\"$numberInt\": \"42\"}}") {
+      t.check(hex == "0C0000001069002A00000000", "bson_extjson_to_hex ok")
+    } else e {
+      t.check(false, e.message())
+    }
+    if _ = mongo.bson_extjson_to_hex("{bad") {
+      t.check(false, "bad extjson expected error")
+    } else e {
+      t.check(e.message().size > 0, "bad extjson error")
+    }
+
+    if u = mongo.parse_uri("mongodb://alice:secret@127.0.0.1:27017/mydb") {
+      t.check(u.contains("alice") && u.contains("mydb"), "parse_uri ok")
+    } else e {
+      t.check(false, e.message())
+    }
+    if _ = mongo.parse_uri("mongodb://testuser:SENTINELpassword1234:27017") {
+      t.check(false, "invalid uri expected error")
+    } else e {
+      t.check(!e.message().contains("SENTINEL"), "credential redacted in uri error")
+    }
+    nil
+  })
+
   port_ch = sync.Channel(Int).new(1)
   stop_ch = sync.Channel(Int).new(1)
   server = spawn {
     if listener = net.TcpListener.listen("127.0.0.1", 0) {
       port_ch.send(listener.port())
-      if conn = listener.accept() {
-        serve_mongo(conn)
+      for i in 0..2 {
+        if conn = listener.accept() {
+          serve_mongo(conn)
+        }
       }
       _ = stop_ch.recv()
       listener.close()
@@ -264,10 +328,15 @@ fn main {
   if port > 0 {
     uri = "mongodb://127.0.0.1:${port}/?directConnection=true&serverSelectionTimeoutMS=2000"
 
-    t.test("connect, ping, CRUD, count, aggregate, drop, and error paths", () {
-      if c = mongo.connect(uri) {
+    t.test("connect, APM, ping, full CRUD, bulk_write, and error paths", () {
+      if c = mongo.connect_with_apm(uri) {
         t.check(!c.is_closed(), "client open")
         t.check(is_ok(c.ping()), "ping ok")
+        if ev = c.take_events() {
+          t.check(ev.contains("ping"), "apm captured ping")
+        } else e {
+          t.check(false, e.message())
+        }
         if res = c.run_command("admin", "{\"ping\": 1}") {
           t.check(res.contains("ok"), "run_command ok")
         } else e {
@@ -276,7 +345,17 @@ fn main {
         if _ = c.run_command("admin", "{\"bogus\": 1}") {
           t.check(false, "bogus command should fail")
         } else e {
-          t.check(e.message().size > 0 && "${e}".size > 0, "bogus command error")
+          t.check(e.message().size > 0 && "${e}".size > 0 && mongo.last_error_reply().size > 0, "bogus command error")
+        }
+        if da = c.database_aggregate("app", "{\"pipeline\": []}") {
+          t.check(da.contains("admins"), "database_aggregate ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.database_aggregate("app", "{bad") {
+          t.check(false, "database_aggregate bad json")
+        } else e {
+          t.check(e.message().size > 0, "database_aggregate bad json err")
         }
 
         if coll = c.collection("app", "users") {
@@ -293,6 +372,17 @@ fn main {
             t.check(e.message().size > 0, "insert_one bad json err")
           }
 
+          if r = coll.insert_many("{\"documents\": [{\"name\": \"Ada\"}]}") {
+            t.check(r.contains("insertedCount"), "insert_many ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.insert_many("{bad") {
+            t.check(false, "insert_many bad json")
+          } else e {
+            t.check(e.message().size > 0, "insert_many bad json err")
+          }
+
           if r = coll.find("{}") {
             t.check(r.contains("Ada"), "find ok")
           } else e {
@@ -307,6 +397,39 @@ fn main {
             t.check(false, "find bad json")
           } else e {
             t.check(e.message().size > 0, "find bad json err")
+          }
+
+          if r = coll.find_one_and_delete("{\"name\": \"Ada\"}") {
+            t.check(r.contains("Ada"), "find_one_and_delete ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.find_one_and_delete("{bad") {
+            t.check(false, "find_one_and_delete bad json")
+          } else e {
+            t.check(e.message().size > 0, "find_one_and_delete bad json err")
+          }
+
+          if r = coll.find_one_and_replace("{\"name\": \"Ada\"}", "{\"name\": \"Grace\"}") {
+            t.check(r.contains("Ada"), "find_one_and_replace ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.find_one_and_replace("{bad", "{}") {
+            t.check(false, "find_one_and_replace bad json")
+          } else e {
+            t.check(e.message().size > 0, "find_one_and_replace bad json err")
+          }
+
+          if r = coll.find_one_and_update("{\"name\": \"Ada\"}", "{\"$set\": {\"age\": 37}}") {
+            t.check(r.contains("Ada"), "find_one_and_update ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.find_one_and_update("{bad", "{}") {
+            t.check(false, "find_one_and_update bad json")
+          } else e {
+            t.check(e.message().size > 0, "find_one_and_update bad json err")
           }
 
           if r = coll.update_one("{\"name\": \"Ada\"}", "{\"$set\": {\"age\": 37}}") {
@@ -375,6 +498,28 @@ fn main {
             t.check(e.message().size > 0, "count_documents bad json err")
           }
 
+          if n = coll.estimated_document_count() {
+            t.check(n == 3, "estimated_document_count ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.estimated_document_count("{bad") {
+            t.check(false, "estimated_document_count bad opts")
+          } else e {
+            t.check(e.message().size > 0, "estimated_document_count bad opts err")
+          }
+
+          if r = coll.distinct("role", "{}") {
+            t.check(r.contains("admin"), "distinct ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.distinct("role", "{bad") {
+            t.check(false, "distinct bad json")
+          } else e {
+            t.check(e.message().size > 0, "distinct bad json err")
+          }
+
           if r = coll.aggregate("{\"pipeline\": [{\"$match\": {}}]}") {
             t.check(r.contains("admins"), "aggregate ok")
           } else e {
@@ -386,81 +531,63 @@ fn main {
             t.check(e.message().size > 0, "aggregate bad json err")
           }
 
+          if r = coll.bulk_write("{\"requests\": [{\"insertOne\": {\"document\": {\"x\": 1}}}]}") {
+            t.check(r.contains("nInserted"), "bulk_write ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = coll.bulk_write("{bad") {
+            t.check(false, "bulk_write bad json")
+          } else e {
+            t.check(e.message().size > 0, "bulk_write bad json err")
+          }
+
           t.check(is_ok(coll.drop()), "drop ok")
 
-          // Close collection & test all closed-handle branches
+          // Closed collection error branches
           coll.close()
           coll.close()
           t.check(coll.is_closed(), "coll closed")
-          if _ = coll.insert_one("{}") {
-            t.check(false, "closed insert_one")
-          } else e {
-            t.check(e.message() == "collection closed", "closed insert_one msg")
-          }
-          if _ = coll.find("{}") {
-            t.check(false, "closed find")
-          } else e {
-            t.check(e.message() == "collection closed", "closed find msg")
-          }
-          if _ = coll.update_one("{}", "{}") {
-            t.check(false, "closed update_one")
-          } else e {
-            t.check(e.message() == "collection closed", "closed update_one msg")
-          }
-          if _ = coll.update_many("{}", "{}") {
-            t.check(false, "closed update_many")
-          } else e {
-            t.check(e.message() == "collection closed", "closed update_many msg")
-          }
-          if _ = coll.replace_one("{}", "{}") {
-            t.check(false, "closed replace_one")
-          } else e {
-            t.check(e.message() == "collection closed", "closed replace_one msg")
-          }
-          if _ = coll.delete_one("{}") {
-            t.check(false, "closed delete_one")
-          } else e {
-            t.check(e.message() == "collection closed", "closed delete_one msg")
-          }
-          if _ = coll.delete_many("{}") {
-            t.check(false, "closed delete_many")
-          } else e {
-            t.check(e.message() == "collection closed", "closed delete_many msg")
-          }
-          if _ = coll.count_documents("{}") {
-            t.check(false, "closed count")
-          } else e {
-            t.check(e.message() == "collection closed", "closed count msg")
-          }
-          if _ = coll.aggregate("{}") {
-            t.check(false, "closed aggregate")
-          } else e {
-            t.check(e.message() == "collection closed", "closed aggregate msg")
-          }
-          t.check(err_msg(coll.drop()) == "collection closed", "closed drop msg")
+          if _ = coll.insert_one("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed insert_one") }
+          if _ = coll.insert_many("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed insert_many") }
+          if _ = coll.find("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed find") }
+          if _ = coll.find_one_and_delete("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed foad") }
+          if _ = coll.find_one_and_replace("{}", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed foar") }
+          if _ = coll.find_one_and_update("{}", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed foau") }
+          if _ = coll.update_one("{}", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed update_one") }
+          if _ = coll.update_many("{}", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed update_many") }
+          if _ = coll.replace_one("{}", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed replace_one") }
+          if _ = coll.delete_one("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed delete_one") }
+          if _ = coll.delete_many("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed delete_many") }
+          if _ = coll.count_documents("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed count") }
+          if _ = coll.estimated_document_count() { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed est_count") }
+          if _ = coll.distinct("k") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed distinct") }
+          if _ = coll.aggregate("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed aggregate") }
+          if _ = coll.bulk_write("{}") { t.check(false, "closed") } else e { t.check(e.message() == "collection closed", "closed bulk_write") }
+          t.check(err_msg(coll.drop()) == "collection closed", "closed drop")
         } else e {
           t.check(false, e.message())
         }
 
-        // Close client & test all closed-handle branches
+        // Closed client error branches
         c.close()
         c.close()
         t.check(c.is_closed(), "client closed")
-        if _ = c.collection("app", "users") {
-          t.check(false, "closed collection")
-        } else e {
-          t.check(e.message() == "client closed", "closed collection msg")
-        }
-        if _ = c.run_command("admin", "{}") {
-          t.check(false, "closed run_command")
-        } else e {
-          t.check(e.message() == "client closed", "closed run_command msg")
-        }
+        if _ = c.take_events() { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed take_events") }
+        if _ = c.collection("app", "users") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed collection") }
+        if _ = c.run_command("admin", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed run_command") }
+        if _ = c.database_aggregate("app", "{}") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed db_aggregate") }
       } else e {
         t.check(false, e.message())
       }
 
-      // Drop error against unreachable server
+      // Plain connect + drop error against unreachable server + invalid URIs
+      if c2 = mongo.connect(uri) {
+        defer c2.close()
+        t.check(is_ok(c2.ping()), "plain connect ping ok")
+      } else e {
+        t.check(false, e.message())
+      }
       if bad_c = mongo.connect("mongodb://127.0.0.1:1/?directConnection=true&serverSelectionTimeoutMS=100") {
         defer bad_c.close()
         if bad_coll = bad_c.collection("app", "users") {
@@ -468,12 +595,15 @@ fn main {
           t.check(err_msg(bad_coll.drop()).size > 0, "drop unreachable error")
         }
       }
-
-      // Invalid URI error
       if _ = mongo.connect("not-a-valid-uri") {
         t.check(false, "invalid uri expected")
       } else e {
         t.check(e.message().size > 0, "invalid uri error msg")
+      }
+      if _ = mongo.connect_with_apm("not-a-valid-uri") {
+        t.check(false, "invalid apm uri expected")
+      } else e {
+        t.check(e.message().size > 0, "invalid apm uri error msg")
       }
       nil
     })
