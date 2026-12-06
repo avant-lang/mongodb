@@ -17,6 +17,27 @@ fn err_msg(r: Void | mongo.MongoError): String {
   }
 }
 
+fn hex_nibble(c: Int): Int {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  0
+}
+
+fn hex_to_bytes(hex: String): Bytes {
+  hb = Buf.new()
+  hb.push_str(hex)
+  b = Buf.new()
+  i = 0
+  while i + 1 < hb.size {
+    hi = hex_nibble(hb[i].to_i())
+    lo = hex_nibble(hb[i + 1].to_i())
+    b.push_byte(hi * 16 + lo)
+    i += 2
+  }
+  b.to_bytes()
+}
+
 // Minimal BSON builder helpers for our in-process MongoDB Wire Protocol server.
 fn bson_doc(fields: Buf): Bytes {
   out = Buf.new()
@@ -227,12 +248,26 @@ fn serve_mongo(conn: net.TcpConn) {
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "find" {
+            if body.to_s().contains("datakeys") {
+              dk_json = "{\"_id\":{\"$binary\":{\"base64\":\"bG9jYWxrZXlsb2NhbGtleQ==\",\"subType\":\"04\"}},\"keyMaterial\":{\"$binary\":{\"base64\":\"ABKBldDEoDW323yejOnIRk6YQmlD9d3eQthd16scKL75nz2LjNL9fgPDZWrFFOlqlhMCFaSrNJfGrFUjYk5JFDO7soG5Syb50k1niJoKg4ilsj0L4mpimFUtTpOr2nzZOeQtvAksEXc7gsFgq8gV7t/U3lsaXPY7I0t42DfSE8EGlPdxRjFdHnxh+OR8h7U9b8Qs5K5UuhgyeyxaBZ1Hgw==\",\"subType\":\"00\"}},\"creationDate\":{\"$date\":{\"$numberLong\":\"1641024000000\"}},\"updateDate\":{\"$date\":{\"$numberLong\":\"1641024000000\"}},\"status\":1,\"masterKey\":{\"provider\":\"local\"}}"
+              if dk_hex = mongo.bson_extjson_to_hex(dk_json) {
+                send_op_msg(conn, req_id, build_cursor_reply("keyvault.datakeys", [hex_to_bytes(dk_hex)]))
+              } else _ {
+                send_op_msg(conn, req_id, build_cursor_reply("keyvault.datakeys", []))
+              }
+            } else {
+              d = Buf.new()
+              bson_f_str(d, "name", "Ada")
+              bson_f_i32(d, "age", 36)
+              bson_f_i64(d, "length", 0)
+              bson_f_i32(d, "chunkSize", 261120)
+              send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
+            }
+          } else if cmd == "listCollections" {
             d = Buf.new()
-            bson_f_str(d, "name", "Ada")
-            bson_f_i32(d, "age", 36)
-            bson_f_i64(d, "length", 0)
-            bson_f_i32(d, "chunkSize", 261120)
-            send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
+            bson_f_str(d, "name", "users")
+            bson_f_str(d, "type", "collection")
+            send_op_msg(conn, req_id, build_cursor_reply("app.$cmd.listCollections", [bson_doc(d)]))
           } else if cmd == "aggregate" {
             tok = Buf.new()
             bson_f_str(tok, "_data", "tok1")
@@ -256,7 +291,7 @@ fn serve_mongo(conn: net.TcpConn) {
             bson_f_i32(f, "nErrors", 0)
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
-          } else if cmd == "commitTransaction" || cmd == "abortTransaction" || cmd == "createIndexes" || cmd == "endSessions" {
+          } else if cmd == "commitTransaction" || cmd == "abortTransaction" || cmd == "createIndexes" || cmd == "dropIndexes" || cmd == "create" || cmd == "endSessions" {
             f = Buf.new()
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
@@ -722,6 +757,128 @@ fn main {
         }
         if _ = c.bulk_write("{bad") { t.check(false, "bad cbw") } else e { t.check(e.message().size > 0, "bad cbw err") }
 
+        // Collection & index management
+        t.check(is_ok(c.create_collection("app", "newcoll")), "create_collection ok")
+        t.check(err_msg(c.create_collection("app", "newcoll", "{bad")).size > 0, "create_collection bad opts")
+        if names = c.list_collection_names("app") {
+          t.check(names.contains("users"), "list_collection_names ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.list_collection_names("app", "{bad") { t.check(false, "bad lcn") } else e { t.check(e.message().size > 0, "list_collection_names bad opts") }
+        if lcs = c.list_collections("app") {
+          t.check(lcs.contains("users"), "list_collections ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.list_collections("app", "{bad") { t.check(false, "bad lc") } else e { t.check(e.message().size > 0, "list_collections bad opts") }
+
+        if ic = c.collection("app", "users") {
+          if ci = ic.create_index("{\"x\": 1}") {
+            t.check(ci.contains("ok"), "create_index ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ic.create_index("{bad") { t.check(false, "bad ci") } else e { t.check(e.message().size > 0, "create_index bad keys") }
+          t.check(is_ok(ic.drop_index("x_1")), "drop_index ok")
+          t.check(err_msg(ic.drop_index("x_1", "{bad")).size > 0, "drop_index bad opts")
+          if li = ic.list_indexes() {
+            t.check(li.contains("documents"), "list_indexes ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ic.list_indexes("{bad") { t.check(false, "bad li") } else e { t.check(e.message().size > 0, "list_indexes bad opts") }
+          ic.close()
+          if _ = ic.create_index("{\"x\": 1}") { t.check(false, "closed ci") } else e { t.check(e.message() == "collection closed", "closed create_index") }
+          t.check(err_msg(ic.drop_index("x_1")) == "collection closed", "closed drop_index")
+          if _ = ic.list_indexes() { t.check(false, "closed li") } else e { t.check(e.message() == "collection closed", "closed list_indexes") }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Explicit Client-Side Field Level Encryption (CSFLE via libmongocrypt)
+        kms_local = "{\"local\":{\"key\":{\"$binary\":{\"base64\":\"Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk\",\"subType\":\"00\"}}}}"
+        keyid_doc = "{\"v\":{\"$binary\":{\"base64\":\"bG9jYWxrZXlsb2NhbGtleQ==\",\"subType\":\"04\"}}}"
+        if _ = c.client_encryption("keyvault", "datakeys", "{bad") { t.check(false, "bad ce kms") } else e { t.check(e.message().size > 0, "ce bad kms err") }
+        if ce = c.client_encryption("keyvault", "datakeys", kms_local) {
+          t.check(!ce.is_closed(), "ce open")
+          if dk = ce.create_data_key("local") {
+            t.check(dk.contains("$binary"), "ce create_data_key ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ce.create_data_key("local", "{bad") { t.check(false, "bad dk") } else e { t.check(e.message().size > 0, "ce create_data_key bad opts") }
+          if gk = ce.get_key(keyid_doc) {
+            t.check(gk.contains("keyMaterial"), "ce get_key ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ce.get_key("{bad") { t.check(false, "bad gk") } else e { t.check(e.message().size > 0, "ce get_key bad") }
+          if gks = ce.get_keys() {
+            t.check(gks.contains("documents"), "ce get_keys ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if gka = ce.get_key_by_alt_name("my_alt") {
+            t.check(gka.contains("keyMaterial"), "ce get_key_by_alt_name ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if aka = ce.add_key_alt_name(keyid_doc, "my_alt") {
+            t.check(aka.size > 0, "ce add_key_alt_name ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ce.add_key_alt_name("{bad", "x") { t.check(false, "bad aka") } else e { t.check(e.message().size > 0, "ce add_key_alt_name bad") }
+          if rka = ce.remove_key_alt_name(keyid_doc, "my_alt") {
+            t.check(rka.size > 0, "ce remove_key_alt_name ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ce.remove_key_alt_name("{bad", "x") { t.check(false, "bad rka") } else e { t.check(e.message().size > 0, "ce remove_key_alt_name bad") }
+          if delk = ce.delete_key(keyid_doc) {
+            t.check(delk.contains("deletedCount"), "ce delete_key ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ce.delete_key("{bad") { t.check(false, "bad delk") } else e { t.check(e.message().size > 0, "ce delete_key bad") }
+          enc_opts = "{\"keyId\":{\"$binary\":{\"base64\":\"bG9jYWxrZXlsb2NhbGtleQ==\",\"subType\":\"04\"}},\"algorithm\":\"AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic\"}"
+          if ct = ce.encrypt("{\"v\":\"hello secret\"}", enc_opts) {
+            t.check(ct.contains("\"subType\" : \"06\""), "ce encrypt ok")
+            if pt = ce.decrypt(ct) {
+              t.check(pt.contains("hello secret"), "ce decrypt ok")
+            } else e {
+              t.check(false, e.message())
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ce.encrypt("{bad", enc_opts) { t.check(false, "bad enc") } else e { t.check(e.message().size > 0, "ce encrypt bad") }
+          if _ = ce.decrypt("{bad") { t.check(false, "bad dec") } else e { t.check(e.message().size > 0, "ce decrypt bad") }
+          if rw = ce.rewrap_many_data_key("{}") {
+            t.check(rw.size > 0, "ce rewrap_many_data_key ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = ce.rewrap_many_data_key("{bad") { t.check(false, "bad rw") } else e { t.check(e.message().size > 0, "ce rewrap bad") }
+
+          ce.close()
+          ce.close()
+          t.check(ce.is_closed(), "ce closed")
+          if _ = ce.create_data_key("local") { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce create_data_key") }
+          if _ = ce.get_key(keyid_doc) { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce get_key") }
+          if _ = ce.get_keys() { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce get_keys") }
+          if _ = ce.get_key_by_alt_name("x") { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce get_key_by_alt_name") }
+          if _ = ce.add_key_alt_name(keyid_doc, "x") { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce add_key_alt_name") }
+          if _ = ce.remove_key_alt_name(keyid_doc, "x") { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce remove_key_alt_name") }
+          if _ = ce.delete_key(keyid_doc) { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce delete_key") }
+          if _ = ce.encrypt("{\"v\":1}", enc_opts) { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce encrypt") }
+          if _ = ce.decrypt(keyid_doc) { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce decrypt") }
+          if _ = ce.rewrap_many_data_key("{}") { t.check(false, "closed") } else e { t.check(e.message() == "client encryption closed", "closed ce rewrap") }
+        } else e {
+          t.check(false, e.message())
+        }
+
         // Closed client error branches
         c.close()
         c.close()
@@ -735,13 +892,20 @@ fn main {
         if _ = c.database_watch("app") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed db watch") }
         if _ = c.gridfs_bucket("app") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed gridfs_bucket") }
         if _ = c.bulk_write("{}") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed client bulk_write") }
+        t.check(err_msg(c.set_server_api("1")) == "client closed", "closed set_server_api")
+        t.check(err_msg(c.create_collection("app", "x")) == "client closed", "closed create_collection")
+        if _ = c.list_collection_names("app") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed list_collection_names") }
+        if _ = c.list_collections("app") { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed list_collections") }
+        if _ = c.client_encryption("keyvault", "datakeys", kms_local) { t.check(false, "closed") } else e { t.check(e.message() == "client closed", "closed client_encryption") }
       } else e {
         t.check(false, e.message())
       }
 
-      // Plain connect + drop error against unreachable server + invalid URIs
+      // Plain connect + set_server_api + unreachable error branches
       if c2 = mongo.connect(uri) {
         defer c2.close()
+        t.check(is_ok(c2.set_server_api("1", true, true)), "set_server_api v1 ok")
+        t.check(err_msg(c2.set_server_api("99")).size > 0, "set_server_api invalid err")
         t.check(is_ok(c2.ping()), "plain connect ping ok")
       } else e {
         t.check(false, e.message())
@@ -753,6 +917,11 @@ fn main {
         } else e {
           t.check(e.message().size > 0, "start_session unreachable error")
         }
+        if bad_ce = bad_c.client_encryption("keyvault", "datakeys", "{\"local\":{\"key\":{\"$binary\":{\"base64\":\"Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk\",\"subType\":\"00\"}}}}") {
+          defer bad_ce.close()
+          if _ = bad_ce.get_keys() { t.check(false, "unreachable get_keys") } else e { t.check(e.message().size > 0, "ce get_keys unreachable err") }
+          if _ = bad_ce.get_key_by_alt_name("x") { t.check(false, "unreachable alt") } else e { t.check(e.message().size > 0, "ce get_key_by_alt_name unreachable err") }
+        } else _ { }
         if bad_coll = bad_c.collection("app", "users") {
           defer bad_coll.close()
           t.check(err_msg(bad_coll.drop()).size > 0, "drop unreachable error")

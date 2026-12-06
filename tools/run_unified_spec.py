@@ -30,7 +30,47 @@ SUITE_DIRS = {
     "transactions": os.path.join(SPEC_BASE, "transactions", "tests", "unified"),
     "change-streams": os.path.join(SPEC_BASE, "change-streams", "tests", "unified"),
     "gridfs": os.path.join(SPEC_BASE, "gridfs", "tests"),
+    "csfle-explicit": os.path.join(SPEC_BASE, "client-side-encryption", "tests", "unified"),
+    "collection-management": os.path.join(SPEC_BASE, "collection-management", "tests"),
+    "index-management": os.path.join(SPEC_BASE, "index-management", "tests"),
+    "run-command": os.path.join(SPEC_BASE, "run-command", "tests", "unified"),
+    "versioned-api": os.path.join(SPEC_BASE, "versioned-api", "tests"),
+    "sessions": os.path.join(SPEC_BASE, "sessions", "tests"),
+    "causal-consistency": os.path.join(SPEC_BASE, "causal-consistency", "tests"),
+    "transactions-convenient-api": os.path.join(SPEC_BASE, "transactions-convenient-api", "tests", "unified"),
+    "read-write-concern": os.path.join(SPEC_BASE, "read-write-concern", "tests", "operation"),
+    "mongodb-handshake": os.path.join(SPEC_BASE, "mongodb-handshake", "tests", "unified"),
 }
+
+# Standard 96-byte local master key for CSFLE explicit encryption tests (base64 of 96 bytes)
+LOCAL_MASTER_KEY_B64 = (
+    "Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ5aXRRMkh"
+    "GRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk"
+)
+
+
+def resolve_kms_providers(kms):
+    if not isinstance(kms, dict):
+        return kms
+    out = {}
+    for k, v in kms.items():
+        if k.startswith("local") and isinstance(v, dict):
+            nv = dict(v)
+            if isinstance(nv.get("key"), dict) and "$$placeholder" in nv["key"]:
+                nv["key"] = {"$binary": {"base64": LOCAL_MASTER_KEY_B64, "subType": "00"}}
+            out[k] = nv
+        else:
+            out[k] = v
+    return out
+
+
+def has_unsupported_kms(kms):
+    if not isinstance(kms, dict):
+        return False
+    for k in kms.keys():
+        if not k.startswith("local"):
+            return True
+    return False
 
 
 class SpecClient:
@@ -69,7 +109,7 @@ def parse_ver(v):
     return tuple(parts)
 
 
-def check_run_on_reqs(reqs, server_ver, topology="replicaset", serverless=False):
+def check_run_on_reqs(reqs, server_ver, topology="replicaset", serverless=False, allow_csfle=False):
     if not reqs:
         return True
     for req in reqs:
@@ -88,7 +128,7 @@ def check_run_on_reqs(reqs, server_ver, topology="replicaset", serverless=False)
                 ok = False
         if "auth" in req and req["auth"] is True:
             ok = False
-        if "csfle" in req and req["csfle"]:
+        if "csfle" in req and req["csfle"] and not allow_csfle:
             ok = False
         if ok:
             return True
@@ -228,17 +268,23 @@ def build_uri_with_opts(base_uri, uri_opts):
 
 
 SUPPORTED_OPS = {
-    "failPoint", "dropCollection", "createCollection", "modifyCollection", "createIndex", "dropIndex", "rename",
+    "failPoint", "dropCollection", "createCollection", "modifyCollection",
+    "listCollectionNames", "listCollections", "dropDatabase",
+    "assertCollectionExists", "assertCollectionNotExists",
+    "createIndex", "dropIndex", "dropIndexes", "listIndexes", "rename",
     "insertOne", "insertMany", "find", "findOne",
     "findOneAndDelete", "findOneAndReplace", "findOneAndUpdate",
     "updateOne", "updateMany", "replaceOne",
     "deleteOne", "deleteMany",
     "count", "countDocuments", "estimatedDocumentCount", "distinct",
     "aggregate", "bulkWrite", "clientBulkWrite",
-    "startTransaction", "commitTransaction", "abortTransaction", "endSession",
+    "startTransaction", "commitTransaction", "abortTransaction", "endSession", "withTransaction",
     "createChangeStream", "iterateUntilDocumentOrError",
     "upload", "download", "delete",
     "runCommand",
+    "createDataKey", "getKey", "getKeys", "getKeyByAltName",
+    "addKeyAltName", "removeKeyAltName", "deleteKey",
+    "encrypt", "decrypt", "rewrapManyDataKey",
 }
 
 
@@ -263,7 +309,8 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
     for fp in files:
         fname = os.path.basename(fp)
         spec = json.load(open(fp, encoding="utf-8"))
-        if not check_run_on_reqs(spec.get("runOnRequirements"), server_ver):
+        allow_csfle = (suite_name == "csfle-explicit")
+        if not check_run_on_reqs(spec.get("runOnRequirements"), server_ver, allow_csfle=allow_csfle):
             skipped += len(spec.get("tests", []))
             continue
 
@@ -272,7 +319,7 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
             if test.get("skipReason"):
                 skipped += 1
                 continue
-            if not check_run_on_reqs(test.get("runOnRequirements"), server_ver):
+            if not check_run_on_reqs(test.get("runOnRequirements"), server_ver, allow_csfle=allow_csfle):
                 skipped += 1
                 continue
 
@@ -282,6 +329,25 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                 skipped_ops.update(unknown)
                 skipped += 1
                 continue
+
+            # Skip CSFLE tests that require Enterprise autoEncryptOpts / mongocryptd / remote KMS
+            if suite_name == "csfle-explicit":
+                needs_enterprise = False
+                for ent in spec.get("createEntities", []):
+                    if "client" in ent and (ent["client"].get("autoEncryptOpts") or ent["client"].get("autoEncryptionOpts")):
+                        needs_enterprise = True
+                    if "clientEncryption" in ent:
+                        ce_opts = ent["clientEncryption"].get("clientEncryptionOpts", {})
+                        if has_unsupported_kms(ce_opts.get("kmsProviders")):
+                            needs_enterprise = True
+                for op in ops:
+                    if op.get("name") in ("createDataKey", "rewrapManyDataKey"):
+                        prov = op.get("arguments", {}).get("kmsProvider") or op.get("arguments", {}).get("provider")
+                        if prov and not prov.startswith("local"):
+                            needs_enterprise = True
+                if needs_enterprise:
+                    skipped += 1
+                    continue
 
             # 1. Initial data
             active_failpoints = []
@@ -309,6 +375,8 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
             entity_sessions = {}  # id -> numeric session_id
             entity_buckets = {}   # id -> db_name
             entity_streams = set()
+            entity_ces = set()
+            entity_values = {}    # saveResultAsEntity values
             setup_ok = True
 
             for ent in spec.get("createEntities", []):
@@ -322,7 +390,34 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                         failed.append((desc, f"create client {cid} failed: {rc['error']}"))
                         setup_ok = False
                         break
+                    if ce.get("serverApi"):
+                        sa = ce["serverApi"]
+                        rsa = cli.call(
+                            op="set_server_api",
+                            client=cid,
+                            version=str(sa.get("version", "1")),
+                            strict=bool(sa.get("strict", False)),
+                            deprecation_errors=bool(sa.get("deprecationErrors", False)),
+                        )
+                        if not rsa["ok"]:
+                            failed.append((desc, f"set_server_api {cid} failed: {rsa['error']}"))
+                            setup_ok = False
+                            break
                     entity_clients[cid] = ce
+                elif "clientEncryption" in ent:
+                    ce = ent["clientEncryption"]
+                    ceid = ce["id"]
+                    ceopts = ce.get("clientEncryptionOpts", {})
+                    kv_client = ceopts.get("keyVaultClient")
+                    kv_ns = ceopts.get("keyVaultNamespace", "keyvault.datakeys")
+                    kv_db, kv_coll = kv_ns.split(".", 1)
+                    kms = resolve_kms_providers(ceopts.get("kmsProviders", {}))
+                    rce = cli.call(op="ce_new", id=ceid, client=kv_client, kv_db=kv_db, kv_coll=kv_coll, kms=json.dumps(kms))
+                    if not rce["ok"]:
+                        failed.append((desc, f"create clientEncryption {ceid} failed: {rce['error']}"))
+                        setup_ok = False
+                        break
+                    entity_ces.add(ceid)
                 elif "database" in ent:
                     de = ent["database"]
                     entity_dbs[de["id"]] = de
@@ -337,7 +432,8 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                     entity_client_for_coll[ce["id"]] = cid
                 elif "session" in ent:
                     se = ent["session"]
-                    rs = cli.call(op="start_session", client=se["client"], id=se["id"])
+                    sopts = se.get("sessionOptions", {})
+                    rs = cli.call(op="start_session", client=se["client"], id=se["id"], opts=json.dumps(sopts) if sopts else "")
                     if not rs["ok"]:
                         failed.append((desc, f"start_session {se['id']} failed: {rs['error']}"))
                         setup_ok = False
@@ -416,34 +512,115 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                             break
                 elif name == "runCommand":
                     de = entity_dbs[obj_id]
-                    cmd = args.pop("command")
+                    cmd = dict(args.pop("command"))
+                    if "$sessionId" in args:
+                        cmd["$sessionId"] = args["$sessionId"]
                     res = cli.call(op="run_command", client=de["client"], db=de["databaseName"], cmd=json.dumps(cmd))
+                elif name == "listCollectionNames":
+                    db_ent = entity_dbs[obj_id]
+                    opts = json.dumps(args) if args else ""
+                    res = cli.call(op="list_collection_names", client=db_ent["client"], db=db_ent["databaseName"], opts=opts)
+                elif name == "listCollections":
+                    db_ent = entity_dbs[obj_id]
+                    opts = json.dumps(args) if args else ""
+                    res = cli.call(op="list_collections", client=db_ent["client"], db=db_ent["databaseName"], opts=opts)
+                elif name == "listIndexes":
+                    opts = json.dumps(args) if args else ""
+                    res = cli.call(op="list_indexes", coll=obj_id, opts=opts)
+                elif name == "createDataKey":
+                    prov = args.pop("kmsProvider")
+                    dk_opts = args.pop("opts", args)
+                    res = cli.call(op="ce_create_datakey", ce=obj_id, provider=prov, opts=json.dumps(dk_opts) if dk_opts else "")
+                elif name == "getKey":
+                    kid = args["id"]
+                    if isinstance(kid, str) and kid in entity_values:
+                        kid = entity_values[kid]
+                    res = cli.call(op="ce_get_key", ce=obj_id, doc=json.dumps({"v": kid}))
+                elif name == "getKeys":
+                    res = cli.call(op="ce_get_keys", ce=obj_id)
+                elif name == "getKeyByAltName":
+                    res = cli.call(op="ce_get_key_by_alt_name", ce=obj_id, alt_name=args["keyAltName"])
+                elif name == "addKeyAltName":
+                    kid = args["id"]
+                    if isinstance(kid, str) and kid in entity_values:
+                        kid = entity_values[kid]
+                    res = cli.call(op="ce_add_key_alt_name", ce=obj_id, doc=json.dumps({"v": kid}), alt_name=args["keyAltName"])
+                elif name == "removeKeyAltName":
+                    kid = args["id"]
+                    if isinstance(kid, str) and kid in entity_values:
+                        kid = entity_values[kid]
+                    res = cli.call(op="ce_remove_key_alt_name", ce=obj_id, doc=json.dumps({"v": kid}), alt_name=args["keyAltName"])
+                elif name == "deleteKey":
+                    kid = args["id"]
+                    if isinstance(kid, str) and kid in entity_values:
+                        kid = entity_values[kid]
+                    res = cli.call(op="ce_delete_key", ce=obj_id, doc=json.dumps({"v": kid}))
+                elif name == "encrypt":
+                    val = args["value"]
+                    eopts = dict(args.get("opts", {}))
+                    if "keyId" in eopts and isinstance(eopts["keyId"], str) and eopts["keyId"] in entity_values:
+                        eopts["keyId"] = entity_values[eopts["keyId"]]
+                    res = cli.call(op="ce_encrypt", ce=obj_id, doc=json.dumps({"v": val}), opts=json.dumps(eopts))
+                elif name == "decrypt":
+                    ct = args["value"]
+                    if isinstance(ct, str) and ct in entity_values:
+                        ct = entity_values[ct]
+                    res = cli.call(op="ce_decrypt", ce=obj_id, doc=json.dumps({"v": ct}))
+                elif name == "rewrapManyDataKey":
+                    flt = args.get("filter", {})
+                    ropts = args.get("opts", {})
+                    res = cli.call(op="ce_rewrap_many_datakey", ce=obj_id, filter=json.dumps(flt), opts=json.dumps(ropts) if ropts else "")
+                elif name == "assertCollectionExists":
+                    r_n = cli.call(op="list_collection_names", client="admin", db=args["databaseName"], opts="")
+                    names = json.loads(r_n["result"]).get("names", []) if r_n["ok"] else []
+                    if args["collectionName"] in names:
+                        res = {"ok": True, "result": "ok", "error": "", "reply": ""}
+                    else:
+                        res = {"ok": False, "result": "", "error": f"collection {args['collectionName']} does not exist", "reply": ""}
+                elif name == "assertCollectionNotExists":
+                    r_n = cli.call(op="list_collection_names", client="admin", db=args["databaseName"], opts="")
+                    names = json.loads(r_n["result"]).get("names", []) if r_n["ok"] else []
+                    if args["collectionName"] not in names:
+                        res = {"ok": True, "result": "ok", "error": "", "reply": ""}
+                    else:
+                        res = {"ok": False, "result": "", "error": f"collection {args['collectionName']} unexpectedly exists", "reply": ""}
+                elif name == "dropDatabase":
+                    if obj_id in entity_dbs:
+                        de = entity_dbs[obj_id]
+                        cmd = {"dropDatabase": 1}
+                        if "$sessionId" in args:
+                            cmd["$sessionId"] = args["$sessionId"]
+                        res = cli.call(op="run_command", client=de["client"], db=de["databaseName"], cmd=json.dumps(cmd))
+                    else:
+                        cmd = {"dropDatabase": 1}
+                        if "$sessionId" in args:
+                            cmd["$sessionId"] = args["$sessionId"]
+                        res = cli.call(op="run_command", client=obj_id, db=args["database"], cmd=json.dumps(cmd))
                 elif name == "dropCollection":
                     db_ent = entity_dbs[obj_id]
-                    cli.call(op="get_collection", client=db_ent["client"], id="tmp_drop", db=db_ent["databaseName"], coll=args["collection"], opts="")
-                    res = cli.call(op="drop", coll="tmp_drop", opts="")
+                    cname = args.pop("collection")
+                    cli.call(op="get_collection", client=db_ent["client"], id="tmp_drop", db=db_ent["databaseName"], coll=cname, opts="")
+                    res = cli.call(op="drop", coll="tmp_drop", opts=json.dumps(args) if args else "")
                 elif name == "createCollection":
                     db_ent = entity_dbs[obj_id]
-                    cmd = {"create": args.pop("collection")}
-                    cmd.update(args)
-                    res = cli.call(op="run_command", client=db_ent["client"], db=db_ent["databaseName"], cmd=json.dumps(cmd))
+                    cname = args.pop("collection")
+                    res = cli.call(op="create_collection", client=db_ent["client"], db=db_ent["databaseName"], name=cname, opts=json.dumps(args) if args else "")
                 elif name == "modifyCollection":
                     db_ent = entity_dbs[obj_id]
                     cmd = {"collMod": args.pop("collection")}
                     cmd.update(args)
                     res = cli.call(op="run_command", client=db_ent["client"], db=db_ent["databaseName"], cmd=json.dumps(cmd))
                 elif name == "createIndex":
-                    db_name, coll_name, _ = entity_colls[obj_id]
-                    cid = entity_client_for_coll[obj_id]
-                    idx = {"key": args.pop("keys"), "name": args.pop("name", "idx_1")}
-                    idx.update(args)
-                    cmd = {"createIndexes": coll_name, "indexes": [idx]}
-                    res = cli.call(op="run_command", client=cid, db=db_name, cmd=json.dumps(cmd))
+                    keys = args.pop("keys")
+                    opts = json.dumps(args) if args else ""
+                    res = cli.call(op="create_index", coll=obj_id, keys=json.dumps(keys), opts=opts)
                 elif name == "dropIndex":
-                    db_name, coll_name, _ = entity_colls[obj_id]
-                    cid = entity_client_for_coll[obj_id]
-                    cmd = {"dropIndexes": coll_name, "index": args["name"]}
-                    res = cli.call(op="run_command", client=cid, db=db_name, cmd=json.dumps(cmd))
+                    iname = args.pop("name")
+                    opts = json.dumps(args) if args else ""
+                    res = cli.call(op="drop_index", coll=obj_id, name=iname, opts=opts)
+                elif name == "dropIndexes":
+                    opts = json.dumps(args) if args else ""
+                    res = cli.call(op="drop_index", coll=obj_id, name="*", opts=opts)
                 elif name == "rename":
                     if obj_id in entity_buckets:
                         fid = args["id"]
@@ -598,6 +775,16 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                                 expect_res = expect_res["$$matchesHexBytes"].upper()
                         elif name == "upload":
                             actual = json.loads(res["result"]).get("_id")
+                        elif name == "listCollectionNames":
+                            actual = json.loads(res["result"]).get("names", [])
+                        elif name in ("listCollections", "listIndexes", "getKeys"):
+                            actual = json.loads(res["result"]).get("documents", [])
+                        elif name in ("createDataKey", "encrypt", "decrypt"):
+                            actual = json.loads(res["result"]).get("v")
+                        elif name in ("getKey", "getKeyByAltName", "addKeyAltName", "removeKeyAltName"):
+                            actual = None if res["result"] == "null" else json.loads(res["result"])
+                        elif name in ("deleteKey", "rewrapManyDataKey"):
+                            actual = json.loads(res["result"])
                         else:
                             parsed_r = json.loads(res["result"])
                             if name == "findOne":
@@ -608,10 +795,14 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                                     wc = entity_colls[obj_id][2].get("writeConcern", {})
                                     if wc.get("w") == 0 and isinstance(actual, dict):
                                         actual = {"acknowledged": False}
+                        if save_as:
+                            entity_values[save_as] = actual
                         if not unified_match(actual, expect_res, root=True):
                             failed.append((desc, f"op {name}: result mismatch: got {actual} want {expect_res}"))
                             test_ok = False
                             break
+                    elif save_as and name in ("createDataKey", "encrypt", "decrypt"):
+                        entity_values[save_as] = json.loads(res["result"]).get("v")
 
             for cid, fp_name in active_failpoints:
                 cli.call(op="run_command", client=cid, db="admin", cmd=json.dumps({"configureFailPoint": fp_name, "mode": "off"}))
@@ -630,6 +821,8 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                         test_ok = False
                         break
 
+            for ceid in entity_ces:
+                cli.call(op="ce_close", id=ceid)
             for bid in entity_buckets:
                 cli.call(op="close_bucket", id=bid)
             for sid in entity_streams:

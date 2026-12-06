@@ -733,10 +733,40 @@ char *avant_mongo_command(void *handle, const char *db, const char *cmd_json, in
     AvantMongoClient *ac = (AvantMongoClient *)handle;
     bson_t *cmd = parse_json_req(cmd_json, cmd_len);
     if (!cmd) return NULL;
+    bson_t *opts = NULL;
+    bson_iter_t it;
+    if (bson_iter_init_find(&it, cmd, "$sessionId") && BSON_ITER_HOLDS_INT(&it)) {
+        int64_t sid = bson_iter_as_int64(&it);
+        mongoc_client_session_t *s = lookup_session(sid);
+        bson_t *clean = bson_new();
+        bson_iter_t ci;
+        if (bson_iter_init(&ci, cmd)) {
+            while (bson_iter_next(&ci)) {
+                if (strcmp(bson_iter_key(&ci), "$sessionId") != 0) {
+                    bson_append_iter(clean, bson_iter_key(&ci), -1, &ci);
+                }
+            }
+        }
+        bson_destroy(cmd);
+        cmd = clean;
+        if (s) {
+            opts = bson_new();
+            bson_error_t serr;
+            if (!mongoc_client_session_append(s, opts, &serr)) {
+                bson_destroy(opts);
+                bson_destroy(cmd);
+                set_err(serr.message);
+                return NULL;
+            }
+        }
+    }
     bson_t reply;
     bson_error_t err;
-    bool ok = mongoc_client_command_simple(ac->client, db, cmd, NULL, &reply, &err);
+    bool ok = opts
+        ? mongoc_client_command_with_opts(ac->client, db, cmd, NULL, opts, &reply, &err)
+        : mongoc_client_command_simple(ac->client, db, cmd, NULL, &reply, &err);
     bson_destroy(cmd);
+    if (opts) bson_destroy(opts);
     if (!ok) {
         set_last_reply_bson(&reply);
         bson_destroy(&reply);
@@ -1296,10 +1326,28 @@ typedef struct {
     int64_t id;
 } AvantMongoSession;
 
-void *avant_mongo_start_session(void *handle) {
+void *avant_mongo_start_session(void *handle, const char *opts_json, int64_t olen) {
     AvantMongoClient *ac = (AvantMongoClient *)handle;
+    mongoc_session_opt_t *sopts = NULL;
+    if (opts_json && olen > 0) {
+        int oerr = 0;
+        bson_t *od = parse_json_opt(opts_json, olen, &oerr);
+        if (oerr) return NULL;
+        if (od) {
+            sopts = mongoc_session_opts_new();
+            bson_iter_t it;
+            if (bson_iter_init_find(&it, od, "causalConsistency") && BSON_ITER_HOLDS_BOOL(&it)) {
+                mongoc_session_opts_set_causal_consistency(sopts, bson_iter_bool(&it));
+            }
+            if (bson_iter_init_find(&it, od, "snapshot") && BSON_ITER_HOLDS_BOOL(&it)) {
+                mongoc_session_opts_set_snapshot(sopts, bson_iter_bool(&it));
+            }
+            bson_destroy(od);
+        }
+    }
     bson_error_t err;
-    mongoc_client_session_t *s = mongoc_client_start_session(ac->client, NULL, &err);
+    mongoc_client_session_t *s = mongoc_client_start_session(ac->client, sopts, &err);
+    if (sopts) mongoc_session_opts_destroy(sopts);
     if (!s) {
         set_err(err.message);
         return NULL;
@@ -1934,6 +1982,654 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
     } else {
         BSON_APPEND_BOOL(&out, "acknowledged", false);
     }
+    char *j = bson_as_canonical_extended_json(&out, NULL);
+    bson_destroy(&out);
+    return j;
+}
+
+
+/* ---- Server API (Versioned API v1) ---- */
+
+int32_t avant_mongo_client_set_server_api(void *handle, const char *version, int32_t strict, int32_t deprecation_errors) {
+    if (!handle) {
+        set_err("client closed");
+        return -1;
+    }
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    mongoc_server_api_version_t ver;
+    if (!version || !mongoc_server_api_version_from_string(version, &ver)) {
+        set_err("unsupported server API version");
+        return -1;
+    }
+    mongoc_server_api_t *api = mongoc_server_api_new(ver);
+    if (!api) {
+        set_err("failed to allocate server API");
+        return -1;
+    }
+    if (strict) mongoc_server_api_strict(api, true);
+    if (deprecation_errors) mongoc_server_api_deprecation_errors(api, true);
+    bson_error_t err;
+    bool ok = mongoc_client_set_server_api(ac->client, api, &err);
+    mongoc_server_api_destroy(api);
+    if (!ok) {
+        set_err(err.message);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- Collection & Index Management ---- */
+
+int32_t avant_mongo_create_collection(void *handle, const char *db, const char *coll, const char *opts_json, int64_t olen) {
+    if (!handle) {
+        set_err("client closed");
+        return -1;
+    }
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    int had_err = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) return -1;
+    mongoc_database_t *database = mongoc_client_get_database(ac->client, db);
+    bson_error_t err;
+    mongoc_collection_t *c = mongoc_database_create_collection(database, coll, opts, &err);
+    if (opts) bson_destroy(opts);
+    mongoc_database_destroy(database);
+    if (!c) {
+        set_err(err.message);
+        return -1;
+    }
+    mongoc_collection_destroy(c);
+    return 0;
+}
+
+char *avant_mongo_list_collection_names(void *handle, const char *db, const char *opts_json, int64_t olen) {
+    if (!handle) {
+        set_err("client closed");
+        return NULL;
+    }
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    int had_err = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) return NULL;
+    mongoc_database_t *database = mongoc_client_get_database(ac->client, db);
+    bson_error_t err;
+    char **names = mongoc_database_get_collection_names_with_opts(database, opts, &err);
+    if (opts) bson_destroy(opts);
+    mongoc_database_destroy(database);
+    if (!names) {
+        set_err(err.message);
+        return NULL;
+    }
+    bson_t out, arr;
+    bson_init(&out);
+    BSON_APPEND_ARRAY_BEGIN(&out, "names", &arr);
+    char idx_buf[16];
+    for (int i = 0; names[i] != NULL; i++) {
+        snprintf(idx_buf, sizeof(idx_buf), "%d", i);
+        BSON_APPEND_UTF8(&arr, idx_buf, names[i]);
+    }
+    bson_append_array_end(&out, &arr);
+    bson_strfreev(names);
+    char *j = bson_as_canonical_extended_json(&out, NULL);
+    bson_destroy(&out);
+    return j;
+}
+
+char *avant_mongo_list_collections(void *handle, const char *db, const char *opts_json, int64_t olen) {
+    if (!handle) {
+        set_err("client closed");
+        return NULL;
+    }
+    AvantMongoClient *ac = (AvantMongoClient *)handle;
+    int had_err = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) return NULL;
+    mongoc_database_t *database = mongoc_client_get_database(ac->client, db);
+    mongoc_cursor_t *cur = mongoc_database_find_collections_with_opts(database, opts);
+    if (opts) bson_destroy(opts);
+    bson_t out, arr;
+    bson_init(&out);
+    BSON_APPEND_ARRAY_BEGIN(&out, "documents", &arr);
+    const bson_t *doc = NULL;
+    char idx_buf[16];
+    int i = 0;
+    while (mongoc_cursor_next(cur, &doc)) {
+        snprintf(idx_buf, sizeof(idx_buf), "%d", i++);
+        BSON_APPEND_DOCUMENT(&arr, idx_buf, doc);
+    }
+    bson_append_array_end(&out, &arr);
+    bson_error_t err;
+    if (mongoc_cursor_error(cur, &err)) {
+        mongoc_cursor_destroy(cur);
+        mongoc_database_destroy(database);
+        bson_destroy(&out);
+        set_err(err.message);
+        return NULL;
+    }
+    mongoc_cursor_destroy(cur);
+    mongoc_database_destroy(database);
+    char *j = bson_as_canonical_extended_json(&out, NULL);
+    bson_destroy(&out);
+    return j;
+}
+
+char *avant_mongo_create_index(void *coll, const char *keys_json, int64_t klen, const char *opts_json, int64_t olen) {
+    if (!coll) {
+        set_err("collection closed");
+        return NULL;
+    }
+    bson_t *keys = parse_json_req(keys_json, klen);
+    if (!keys) return NULL;
+    int had_err = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) {
+        bson_destroy(keys);
+        return NULL;
+    }
+    bson_t *cmd_opts = NULL;
+    bson_t *idx_opts = NULL;
+    if (opts) {
+        cmd_opts = bson_new();
+        idx_opts = bson_new();
+        bson_iter_t it;
+        if (bson_iter_init(&it, opts)) {
+            while (bson_iter_next(&it)) {
+                const char *k = bson_iter_key(&it);
+                if (strcmp(k, "sessionId") == 0 || strcmp(k, "writeConcern") == 0 || strcmp(k, "commitQuorum") == 0) {
+                    bson_append_iter(cmd_opts, k, -1, &it);
+                } else {
+                    bson_append_iter(idx_opts, k, -1, &it);
+                }
+            }
+        }
+        bson_destroy(opts);
+    }
+    mongoc_index_model_t *model = mongoc_index_model_new(keys, idx_opts);
+    bson_t reply;
+    bson_error_t err;
+    bool ok = mongoc_collection_create_indexes_with_opts(
+        (mongoc_collection_t *)coll, &model, 1, cmd_opts, &reply, &err);
+    mongoc_index_model_destroy(model);
+    bson_destroy(keys);
+    if (cmd_opts) bson_destroy(cmd_opts);
+    if (idx_opts) bson_destroy(idx_opts);
+    if (!ok) {
+        set_last_reply_bson(&reply);
+        bson_destroy(&reply);
+        set_err(err.message);
+        return NULL;
+    }
+    char *j = bson_as_canonical_extended_json(&reply, NULL);
+    bson_destroy(&reply);
+    return j;
+}
+
+int32_t avant_mongo_drop_index(void *coll, const char *name, const char *opts_json, int64_t olen) {
+    if (!coll) {
+        set_err("collection closed");
+        return -1;
+    }
+    int had_err = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) return -1;
+    bson_error_t err;
+    bool ok = mongoc_collection_drop_index_with_opts((mongoc_collection_t *)coll, name, opts, &err);
+    if (opts) bson_destroy(opts);
+    if (!ok) {
+        set_err(err.message);
+        return -1;
+    }
+    return 0;
+}
+
+char *avant_mongo_list_indexes(void *coll, const char *opts_json, int64_t olen) {
+    if (!coll) {
+        set_err("collection closed");
+        return NULL;
+    }
+    int had_err = 0;
+    bson_t *opts = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) return NULL;
+    mongoc_cursor_t *cur = mongoc_collection_find_indexes_with_opts((mongoc_collection_t *)coll, opts);
+    if (opts) bson_destroy(opts);
+    bson_t out, arr;
+    bson_init(&out);
+    BSON_APPEND_ARRAY_BEGIN(&out, "documents", &arr);
+    const bson_t *doc = NULL;
+    char idx_buf[16];
+    int i = 0;
+    while (mongoc_cursor_next(cur, &doc)) {
+        snprintf(idx_buf, sizeof(idx_buf), "%d", i++);
+        BSON_APPEND_DOCUMENT(&arr, idx_buf, doc);
+    }
+    bson_append_array_end(&out, &arr);
+    bson_error_t err;
+    if (mongoc_cursor_error(cur, &err)) {
+        mongoc_cursor_destroy(cur);
+        bson_destroy(&out);
+        set_err(err.message);
+        return NULL;
+    }
+    mongoc_cursor_destroy(cur);
+    char *j = bson_as_canonical_extended_json(&out, NULL);
+    bson_destroy(&out);
+    return j;
+}
+
+/* ---- Explicit Client-Side Field Level Encryption (CSFLE via libmongocrypt) ---- */
+
+static bool extract_value_field(const bson_t *doc, const char *field, bson_value_t *out) {
+    bson_iter_t it;
+    if (!bson_iter_init_find(&it, doc, field)) return false;
+    bson_value_copy(bson_iter_value(&it), out);
+    return true;
+}
+
+static char *wrap_bson_value_json(const bson_value_t *val) {
+    bson_t out;
+    bson_init(&out);
+    bson_append_value(&out, "v", 1, val);
+    char *j = bson_as_canonical_extended_json(&out, NULL);
+    bson_destroy(&out);
+    return j;
+}
+
+void *avant_mongo_ce_new(void *kv_client_handle, const char *kv_db, const char *kv_coll, const char *kms_json, int64_t klen) {
+    ensure_init();
+    if (!kv_client_handle) {
+        set_err("keyvault client closed");
+        return NULL;
+    }
+    bson_t *kms = parse_json_req(kms_json, klen);
+    if (!kms) return NULL;
+    AvantMongoClient *ac = (AvantMongoClient *)kv_client_handle;
+    mongoc_client_encryption_opts_t *opts = mongoc_client_encryption_opts_new();
+    mongoc_client_encryption_opts_set_keyvault_client(opts, ac->client);
+    mongoc_client_encryption_opts_set_keyvault_namespace(opts, kv_db, kv_coll);
+    mongoc_client_encryption_opts_set_kms_providers(opts, kms);
+    bson_destroy(kms);
+    bson_error_t err;
+    mongoc_client_encryption_t *ce = mongoc_client_encryption_new(opts, &err);
+    mongoc_client_encryption_opts_destroy(opts);
+    if (!ce) {
+        set_err(err.message);
+        return NULL;
+    }
+    return ce;
+}
+
+void avant_mongo_ce_destroy(void *ce) {
+    if (ce) mongoc_client_encryption_destroy((mongoc_client_encryption_t *)ce);
+}
+
+char *avant_mongo_ce_create_datakey(void *ce, const char *kms_provider, const char *opts_json, int64_t olen) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    int had_err = 0;
+    bson_t *opts_doc = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) return NULL;
+    mongoc_client_encryption_datakey_opts_t *dkopts = mongoc_client_encryption_datakey_opts_new();
+    char **alt_names = NULL;
+    uint32_t alt_count = 0;
+    if (opts_doc) {
+        bson_iter_t it;
+        if (bson_iter_init_find(&it, opts_doc, "masterKey") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
+            const uint8_t *d; uint32_t dl; bson_iter_document(&it, &dl, &d);
+            bson_t mk; bson_init_static(&mk, d, dl);
+            mongoc_client_encryption_datakey_opts_set_masterkey(dkopts, &mk);
+        }
+        if (bson_iter_init_find(&it, opts_doc, "keyAltNames") && BSON_ITER_HOLDS_ARRAY(&it)) {
+            bson_iter_t sub;
+            if (bson_iter_recurse(&it, &sub)) {
+                while (bson_iter_next(&sub)) {
+                    if (BSON_ITER_HOLDS_UTF8(&sub)) alt_count++;
+                }
+            }
+            if (alt_count > 0) {
+                alt_names = (char **)calloc(alt_count, sizeof(char *));
+                uint32_t idx = 0;
+                if (bson_iter_recurse(&it, &sub)) {
+                    while (bson_iter_next(&sub) && idx < alt_count) {
+                        if (BSON_ITER_HOLDS_UTF8(&sub)) {
+                            alt_names[idx++] = bson_strdup(bson_iter_utf8(&sub, NULL));
+                        }
+                    }
+                }
+                mongoc_client_encryption_datakey_opts_set_keyaltnames(dkopts, alt_names, alt_count);
+            }
+        }
+        if (bson_iter_init_find(&it, opts_doc, "keyMaterial") && BSON_ITER_HOLDS_BINARY(&it)) {
+            const uint8_t *bin; uint32_t blen; bson_subtype_t st;
+            bson_iter_binary(&it, &st, &blen, &bin);
+            mongoc_client_encryption_datakey_opts_set_keymaterial(dkopts, bin, blen);
+        }
+    }
+    bson_value_t keyid = {0};
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_create_datakey(
+        (mongoc_client_encryption_t *)ce, kms_provider, dkopts, &keyid, &err);
+    mongoc_client_encryption_datakey_opts_destroy(dkopts);
+    if (alt_names) {
+        for (uint32_t i = 0; i < alt_count; i++) bson_free(alt_names[i]);
+        free(alt_names);
+    }
+    if (opts_doc) bson_destroy(opts_doc);
+    if (!ok) {
+        set_err(err.message);
+        return NULL;
+    }
+    char *j = wrap_bson_value_json(&keyid);
+    bson_value_destroy(&keyid);
+    return j;
+}
+
+char *avant_mongo_ce_get_key(void *ce, const char *keyid_doc_json, int64_t klen) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t *doc = parse_json_req(keyid_doc_json, klen);
+    if (!doc) return NULL;
+    bson_value_t keyid = {0};
+    if (!extract_value_field(doc, "v", &keyid)) {
+        bson_destroy(doc);
+        set_err("missing 'v' field in keyid doc");
+        return NULL;
+    }
+    bson_destroy(doc);
+    bson_t key_doc;
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_get_key((mongoc_client_encryption_t *)ce, &keyid, &key_doc, &err);
+    bson_value_destroy(&keyid);
+    if (!ok) {
+        bson_destroy(&key_doc);
+        set_err(err.message);
+        return NULL;
+    }
+    if (bson_empty(&key_doc)) {
+        bson_destroy(&key_doc);
+        return bson_strdup("null");
+    }
+    char *j = bson_as_canonical_extended_json(&key_doc, NULL);
+    bson_destroy(&key_doc);
+    return j;
+}
+
+char *avant_mongo_ce_get_keys(void *ce) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_error_t err;
+    mongoc_cursor_t *cur = mongoc_client_encryption_get_keys((mongoc_client_encryption_t *)ce, &err);
+    if (!cur) {
+        set_err(err.message);
+        return NULL;
+    }
+    bson_t out, arr;
+    bson_init(&out);
+    BSON_APPEND_ARRAY_BEGIN(&out, "documents", &arr);
+    const bson_t *doc = NULL;
+    char idx_buf[16];
+    int i = 0;
+    while (mongoc_cursor_next(cur, &doc)) {
+        snprintf(idx_buf, sizeof(idx_buf), "%d", i++);
+        BSON_APPEND_DOCUMENT(&arr, idx_buf, doc);
+    }
+    bson_append_array_end(&out, &arr);
+    if (mongoc_cursor_error(cur, &err)) {
+        mongoc_cursor_destroy(cur);
+        bson_destroy(&out);
+        set_err(err.message);
+        return NULL;
+    }
+    mongoc_cursor_destroy(cur);
+    char *j = bson_as_canonical_extended_json(&out, NULL);
+    bson_destroy(&out);
+    return j;
+}
+
+char *avant_mongo_ce_get_key_by_alt_name(void *ce, const char *alt_name) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t key_doc;
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_get_key_by_alt_name(
+        (mongoc_client_encryption_t *)ce, alt_name, &key_doc, &err);
+    if (!ok) {
+        bson_destroy(&key_doc);
+        set_err(err.message);
+        return NULL;
+    }
+    if (bson_empty(&key_doc)) {
+        bson_destroy(&key_doc);
+        return bson_strdup("null");
+    }
+    char *j = bson_as_canonical_extended_json(&key_doc, NULL);
+    bson_destroy(&key_doc);
+    return j;
+}
+
+char *avant_mongo_ce_add_key_alt_name(void *ce, const char *keyid_doc_json, int64_t klen, const char *alt_name) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t *doc = parse_json_req(keyid_doc_json, klen);
+    if (!doc) return NULL;
+    bson_value_t keyid = {0};
+    if (!extract_value_field(doc, "v", &keyid)) {
+        bson_destroy(doc);
+        set_err("missing 'v' field in keyid doc");
+        return NULL;
+    }
+    bson_destroy(doc);
+    bson_t key_doc;
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_add_key_alt_name(
+        (mongoc_client_encryption_t *)ce, &keyid, alt_name, &key_doc, &err);
+    bson_value_destroy(&keyid);
+    if (!ok) {
+        bson_destroy(&key_doc);
+        set_err(err.message);
+        return NULL;
+    }
+    if (bson_empty(&key_doc)) {
+        bson_destroy(&key_doc);
+        return bson_strdup("null");
+    }
+    char *j = bson_as_canonical_extended_json(&key_doc, NULL);
+    bson_destroy(&key_doc);
+    return j;
+}
+
+char *avant_mongo_ce_remove_key_alt_name(void *ce, const char *keyid_doc_json, int64_t klen, const char *alt_name) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t *doc = parse_json_req(keyid_doc_json, klen);
+    if (!doc) return NULL;
+    bson_value_t keyid = {0};
+    if (!extract_value_field(doc, "v", &keyid)) {
+        bson_destroy(doc);
+        set_err("missing 'v' field in keyid doc");
+        return NULL;
+    }
+    bson_destroy(doc);
+    bson_t key_doc;
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_remove_key_alt_name(
+        (mongoc_client_encryption_t *)ce, &keyid, alt_name, &key_doc, &err);
+    bson_value_destroy(&keyid);
+    if (!ok) {
+        bson_destroy(&key_doc);
+        set_err(err.message);
+        return NULL;
+    }
+    if (bson_empty(&key_doc)) {
+        bson_destroy(&key_doc);
+        return bson_strdup("null");
+    }
+    char *j = bson_as_canonical_extended_json(&key_doc, NULL);
+    bson_destroy(&key_doc);
+    return j;
+}
+
+char *avant_mongo_ce_delete_key(void *ce, const char *keyid_doc_json, int64_t klen) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t *doc = parse_json_req(keyid_doc_json, klen);
+    if (!doc) return NULL;
+    bson_value_t keyid = {0};
+    if (!extract_value_field(doc, "v", &keyid)) {
+        bson_destroy(doc);
+        set_err("missing 'v' field in keyid doc");
+        return NULL;
+    }
+    bson_destroy(doc);
+    bson_t reply;
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_delete_key((mongoc_client_encryption_t *)ce, &keyid, &reply, &err);
+    bson_value_destroy(&keyid);
+    if (!ok) {
+        bson_destroy(&reply);
+        set_err(err.message);
+        return NULL;
+    }
+    char *j = bson_as_canonical_extended_json(&reply, NULL);
+    bson_destroy(&reply);
+    return j;
+}
+
+char *avant_mongo_ce_encrypt(void *ce, const char *val_doc_json, int64_t vlen, const char *opts_json, int64_t olen) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t *vdoc = parse_json_req(val_doc_json, vlen);
+    if (!vdoc) return NULL;
+    bson_value_t val = {0};
+    if (!extract_value_field(vdoc, "v", &val)) {
+        bson_destroy(vdoc);
+        set_err("missing 'v' field in value doc");
+        return NULL;
+    }
+    bson_destroy(vdoc);
+    bson_t *odoc = parse_json_req(opts_json, olen);
+    if (!odoc) {
+        bson_value_destroy(&val);
+        return NULL;
+    }
+    mongoc_client_encryption_encrypt_opts_t *eopts = mongoc_client_encryption_encrypt_opts_new();
+    bson_iter_t it;
+    if (bson_iter_init_find(&it, odoc, "keyId")) {
+        mongoc_client_encryption_encrypt_opts_set_keyid(eopts, bson_iter_value(&it));
+    }
+    if (bson_iter_init_find(&it, odoc, "keyAltName") && BSON_ITER_HOLDS_UTF8(&it)) {
+        mongoc_client_encryption_encrypt_opts_set_keyaltname(eopts, bson_iter_utf8(&it, NULL));
+    }
+    if (bson_iter_init_find(&it, odoc, "algorithm") && BSON_ITER_HOLDS_UTF8(&it)) {
+        mongoc_client_encryption_encrypt_opts_set_algorithm(eopts, bson_iter_utf8(&it, NULL));
+    }
+    if (bson_iter_init_find(&it, odoc, "contentionFactor") && BSON_ITER_HOLDS_INT(&it)) {
+        mongoc_client_encryption_encrypt_opts_set_contention_factor(eopts, bson_iter_as_int64(&it));
+    }
+    if (bson_iter_init_find(&it, odoc, "queryType") && BSON_ITER_HOLDS_UTF8(&it)) {
+        mongoc_client_encryption_encrypt_opts_set_query_type(eopts, bson_iter_utf8(&it, NULL));
+    }
+    bson_value_t ct = {0};
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_encrypt((mongoc_client_encryption_t *)ce, &val, eopts, &ct, &err);
+    mongoc_client_encryption_encrypt_opts_destroy(eopts);
+    bson_destroy(odoc);
+    bson_value_destroy(&val);
+    if (!ok) {
+        set_err(err.message);
+        return NULL;
+    }
+    char *j = wrap_bson_value_json(&ct);
+    bson_value_destroy(&ct);
+    return j;
+}
+
+char *avant_mongo_ce_decrypt(void *ce, const char *ct_doc_json, int64_t clen) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t *cdoc = parse_json_req(ct_doc_json, clen);
+    if (!cdoc) return NULL;
+    bson_value_t ct = {0};
+    if (!extract_value_field(cdoc, "v", &ct)) {
+        bson_destroy(cdoc);
+        set_err("missing 'v' field in ciphertext doc");
+        return NULL;
+    }
+    bson_destroy(cdoc);
+    bson_value_t out = {0};
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_decrypt((mongoc_client_encryption_t *)ce, &ct, &out, &err);
+    bson_value_destroy(&ct);
+    if (!ok) {
+        set_err(err.message);
+        return NULL;
+    }
+    char *j = wrap_bson_value_json(&out);
+    bson_value_destroy(&out);
+    return j;
+}
+
+char *avant_mongo_ce_rewrap_many_datakey(void *ce, const char *filter_json, int64_t flen, const char *opts_json, int64_t olen) {
+    if (!ce) {
+        set_err("client encryption closed");
+        return NULL;
+    }
+    bson_t *filter = parse_json_req(filter_json, flen);
+    if (!filter) return NULL;
+    int had_err = 0;
+    bson_t *odoc = parse_json_opt(opts_json, olen, &had_err);
+    if (had_err) {
+        bson_destroy(filter);
+        return NULL;
+    }
+    const char *provider = NULL;
+    bson_t mk_storage;
+    const bson_t *master_key = NULL;
+    if (odoc) {
+        bson_iter_t it;
+        if (bson_iter_init_find(&it, odoc, "provider") && BSON_ITER_HOLDS_UTF8(&it)) {
+            provider = bson_iter_utf8(&it, NULL);
+        }
+        if (bson_iter_init_find(&it, odoc, "masterKey") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
+            const uint8_t *d; uint32_t dl; bson_iter_document(&it, &dl, &d);
+            bson_init_static(&mk_storage, d, dl);
+            master_key = &mk_storage;
+        }
+    }
+    mongoc_client_encryption_rewrap_many_datakey_result_t *res =
+        mongoc_client_encryption_rewrap_many_datakey_result_new();
+    bson_error_t err;
+    bool ok = mongoc_client_encryption_rewrap_many_datakey(
+        (mongoc_client_encryption_t *)ce, filter, provider, master_key, res, &err);
+    bson_destroy(filter);
+    if (odoc) bson_destroy(odoc);
+    if (!ok) {
+        mongoc_client_encryption_rewrap_many_datakey_result_destroy(res);
+        set_err(err.message);
+        return NULL;
+    }
+    const bson_t *bwr = mongoc_client_encryption_rewrap_many_datakey_result_get_bulk_write_result(res);
+    bson_t out;
+    bson_init(&out);
+    if (bwr) BSON_APPEND_DOCUMENT(&out, "bulkWriteResult", bwr);
+    mongoc_client_encryption_rewrap_many_datakey_result_destroy(res);
     char *j = bson_as_canonical_extended_json(&out, NULL);
     bson_destroy(&out);
     return j;

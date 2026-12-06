@@ -29,6 +29,17 @@ struct Req {
   pub session: String = ""
   pub bucket: String = ""
   pub stream: String = ""
+  pub version: String = ""
+  pub strict: Bool = false
+  pub deprecation_errors: Bool = false
+  pub name: String = ""
+  pub keys: String = ""
+  pub ce: String = ""
+  pub provider: String = ""
+  pub alt_name: String = ""
+  pub kms: String = ""
+  pub kv_db: String = ""
+  pub kv_coll: String = ""
 }
 
 struct Resp {
@@ -57,6 +68,7 @@ fn main {
   sessions = Hash(String, mongo.Session).new()
   buckets = Hash(String, mongo.GridFSBucket).new()
   streams = Hash(String, mongo.ChangeStream).new()
+  ces = Hash(String, mongo.ClientEncryption).new()
 
   while true {
     if line = read_line() {
@@ -358,7 +370,7 @@ fn main {
           }
         } else if op == "start_session" {
           if c = clients.get(req.client) {
-            if s = c.start_session() {
+            if s = c.start_session(req.opts) {
               sessions[req.id] = s
               puts(ok_int_resp(s.id()))
             } else e {
@@ -505,6 +517,193 @@ fn main {
             streams.delete(req.id)
           }
           puts(ok_resp("closed"))
+        } else if op == "set_server_api" {
+          if c = clients.get(req.client) {
+            switch c.set_server_api(req.version, req.strict, req.deprecation_errors) {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("ok")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "create_collection" {
+          if c = clients.get(req.client) {
+            switch c.create_collection(req.db, req.name, req.opts) {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("ok")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "list_collection_names" {
+          if c = clients.get(req.client) {
+            if r = c.list_collection_names(req.db, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "list_collections" {
+          if c = clients.get(req.client) {
+            if r = c.list_collections(req.db, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "create_index" {
+          if coll = colls.get(req.coll) {
+            if r = coll.create_index(req.keys, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "drop_index" {
+          if coll = colls.get(req.coll) {
+            switch coll.drop_index(req.name, req.opts) {
+              case e: mongo.MongoError { puts(err_resp(e)) }
+              else { puts(ok_resp("ok")) }
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "list_indexes" {
+          if coll = colls.get(req.coll) {
+            if r = coll.list_indexes(req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown collection" }))
+          }
+        } else if op == "ce_new" {
+          if c = clients.get(req.client) {
+            if old = ces.get(req.id) {
+              old.close()
+            }
+            if ce = c.client_encryption(req.kv_db, req.kv_coll, req.kms) {
+              ces[req.id] = ce
+              puts(ok_resp("ok"))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown client" }))
+          }
+        } else if op == "ce_close" {
+          if ce = ces.get(req.id) {
+            ce.close()
+            ces.delete(req.id)
+          }
+          puts(ok_resp("closed"))
+        } else if op == "ce_create_datakey" {
+          if ce = ces.get(req.ce) {
+            if r = ce.create_data_key(req.provider, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_get_key" {
+          if ce = ces.get(req.ce) {
+            if r = ce.get_key(req.doc) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_get_keys" {
+          if ce = ces.get(req.ce) {
+            if r = ce.get_keys() {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_get_key_by_alt_name" {
+          if ce = ces.get(req.ce) {
+            if r = ce.get_key_by_alt_name(req.alt_name) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_add_key_alt_name" {
+          if ce = ces.get(req.ce) {
+            if r = ce.add_key_alt_name(req.doc, req.alt_name) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_remove_key_alt_name" {
+          if ce = ces.get(req.ce) {
+            if r = ce.remove_key_alt_name(req.doc, req.alt_name) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_delete_key" {
+          if ce = ces.get(req.ce) {
+            if r = ce.delete_key(req.doc) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_encrypt" {
+          if ce = ces.get(req.ce) {
+            if r = ce.encrypt(req.doc, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_decrypt" {
+          if ce = ces.get(req.ce) {
+            if r = ce.decrypt(req.doc) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
+        } else if op == "ce_rewrap_many_datakey" {
+          if ce = ces.get(req.ce) {
+            if r = ce.rewrap_many_data_key(req.filter, req.opts) {
+              puts(ok_resp(r))
+            } else e {
+              puts(err_resp(e))
+            }
+          } else {
+            puts(err_resp(mongo.MongoError { msg: "unknown clientEncryption" }))
+          }
         } else {
           puts(err_resp(mongo.MongoError { msg: "unknown op: " + op }))
         }

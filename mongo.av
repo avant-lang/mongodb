@@ -31,7 +31,7 @@ lib MongoC {
   fun blocking avant_mongo_aggregate(coll: Ptr(Void), pipeline_json: String, plen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_bulk_write(coll: Ptr(Void), wrapped_json: String, wlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_drop(coll: Ptr(Void), opts_json: String, olen: Int): Int32
-  fun avant_mongo_start_session(client: Ptr(Void)): Ptr(Void)?
+  fun avant_mongo_start_session(client: Ptr(Void), opts_json: String, olen: Int): Ptr(Void)?
   fun avant_mongo_session_id(sh: Ptr(Void)): Int
   fun avant_mongo_session_start_tx(sh: Ptr(Void), opts_json: String, olen: Int): Int32
   fun blocking avant_mongo_session_commit_tx(sh: Ptr(Void)): Int32
@@ -50,6 +50,25 @@ lib MongoC {
   fun blocking avant_mongo_gridfs_delete(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Int32
   fun blocking avant_mongo_gridfs_find(bucket: Ptr(Void), filter_json: String, flen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_client_bulk_write(client: Ptr(Void), wrapped_json: String, wlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun avant_mongo_client_set_server_api(client: Ptr(Void), version: String, strict: Int32, deprecation_errors: Int32): Int32
+  fun blocking avant_mongo_create_collection(client: Ptr(Void), db: String, coll: String, opts_json: String, olen: Int): Int32
+  fun blocking avant_mongo_list_collection_names(client: Ptr(Void), db: String, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_list_collections(client: Ptr(Void), db: String, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_create_index(coll: Ptr(Void), keys_json: String, klen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_drop_index(coll: Ptr(Void), name: String, opts_json: String, olen: Int): Int32
+  fun blocking avant_mongo_list_indexes(coll: Ptr(Void), opts_json: String, olen: Int): Ptr(UInt8)?
+  fun avant_mongo_ce_new(kv_client: Ptr(Void), kv_db: String, kv_coll: String, kms_json: String, klen: Int): Ptr(Void)?
+  fun avant_mongo_ce_destroy(ce: Ptr(Void))
+  fun blocking avant_mongo_ce_create_datakey(ce: Ptr(Void), kms_provider: String, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_get_key(ce: Ptr(Void), keyid_doc_json: String, klen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_get_keys(ce: Ptr(Void)): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_get_key_by_alt_name(ce: Ptr(Void), alt_name: String): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_add_key_alt_name(ce: Ptr(Void), keyid_doc_json: String, klen: Int, alt_name: String): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_remove_key_alt_name(ce: Ptr(Void), keyid_doc_json: String, klen: Int, alt_name: String): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_delete_key(ce: Ptr(Void), keyid_doc_json: String, klen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_encrypt(ce: Ptr(Void), val_doc_json: String, vlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_decrypt(ce: Ptr(Void), ct_doc_json: String, clen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_ce_rewrap_many_datakey(ce: Ptr(Void), filter_json: String, flen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
 }
 
 pub struct MongoError: Error {
@@ -286,6 +305,36 @@ pub class Collection {
   pub fn bulk_write(wrapped_requests_json: String, opts_json: String = ""): String | MongoError {
     if h = self.handle {
       if out = MongoC.avant_mongo_bulk_write(h, wrapped_requests_json, wrapped_requests_json.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "collection closed" }
+  }
+
+  pub fn create_index(keys_json: String, opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_create_index(h, keys_json, keys_json.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "collection closed" }
+  }
+
+  pub fn drop_index(name: String, opts_json: String = ""): Void | MongoError {
+    if h = self.handle {
+      if MongoC.avant_mongo_drop_index(h, name, opts_json, opts_json.size).to_i() == 0 {
+        return
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    return MongoError { msg: "collection closed" }
+  }
+
+  pub fn list_indexes(opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_list_indexes(h, opts_json, opts_json.size) {
         return take_c_str(out)
       }
       return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
@@ -550,9 +599,9 @@ pub class Client {
     return
   }
 
-  pub fn start_session: Session | MongoError {
+  pub fn start_session(opts_json: String = ""): Session | MongoError {
     if h = self.handle {
-      if s = MongoC.avant_mongo_start_session(h) {
+      if s = MongoC.avant_mongo_start_session(h, opts_json, opts_json.size) {
         return Session.new(s)
       }
       return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
@@ -598,6 +647,179 @@ pub class Client {
       return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
     }
     MongoError { msg: "client closed" }
+  }
+
+  pub fn set_server_api(version: String, strict: Bool = false, deprecation_errors: Bool = false): Void | MongoError {
+    if h = self.handle {
+      s = if strict { 1.to_i32() } else { 0.to_i32() }
+      d = if deprecation_errors { 1.to_i32() } else { 0.to_i32() }
+      if MongoC.avant_mongo_client_set_server_api(h, version, s, d).to_i() == 0 {
+        return
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    return MongoError { msg: "client closed" }
+  }
+
+  pub fn create_collection(db: String, name: String, opts_json: String = ""): Void | MongoError {
+    if h = self.handle {
+      if MongoC.avant_mongo_create_collection(h, db, name, opts_json, opts_json.size).to_i() == 0 {
+        return
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    return MongoError { msg: "client closed" }
+  }
+
+  pub fn list_collection_names(db: String, opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_list_collection_names(h, db, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
+  }
+
+  pub fn list_collections(db: String, opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_list_collections(h, db, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
+  }
+
+  pub fn client_encryption(kv_db: String, kv_coll: String, kms_providers_json: String): ClientEncryption | MongoError {
+    if h = self.handle {
+      if ce = MongoC.avant_mongo_ce_new(h, kv_db, kv_coll, kms_providers_json, kms_providers_json.size) {
+        return ClientEncryption.new(ce)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client closed" }
+  }
+}
+
+pub class ClientEncryption {
+  handle: Ptr(Void)?
+
+  fn initialize(self.handle) {
+  }
+
+  pub fn is_closed: Bool {
+    if _ = self.handle {
+      return false
+    }
+    true
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      MongoC.avant_mongo_ce_destroy(h)
+    }
+  }
+
+  pub fn create_data_key(kms_provider: String, opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_create_datakey(h, kms_provider, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn get_key(keyid_doc_json: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_get_key(h, keyid_doc_json, keyid_doc_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn get_keys: String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_get_keys(h) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn get_key_by_alt_name(alt_name: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_get_key_by_alt_name(h, alt_name) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn add_key_alt_name(keyid_doc_json: String, alt_name: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_add_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn remove_key_alt_name(keyid_doc_json: String, alt_name: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_remove_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn delete_key(keyid_doc_json: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_delete_key(h, keyid_doc_json, keyid_doc_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn encrypt(val_doc_json: String, opts_json: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_encrypt(h, val_doc_json, val_doc_json.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn decrypt(ct_doc_json: String): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_decrypt(h, ct_doc_json, ct_doc_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
+  }
+
+  pub fn rewrap_many_data_key(filter_json: String, opts_json: String = ""): String | MongoError {
+    if h = self.handle {
+      if out = MongoC.avant_mongo_ce_rewrap_many_datakey(h, filter_json, filter_json.size, opts_json, opts_json.size) {
+        return take_c_str(out)
+      }
+      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    }
+    MongoError { msg: "client encryption closed" }
   }
 }
 

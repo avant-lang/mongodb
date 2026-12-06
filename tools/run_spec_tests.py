@@ -269,10 +269,40 @@ def run_uri_suites(cli):
     return passed, failed, skipped
 
 
+def run_bson_binary_vector(cli):
+    vdir = os.path.join(SPEC_ROOT, "bson-binary-vector", "tests")
+    files = sorted(glob.glob(os.path.join(vdir, "*.json")))
+    passed = 0
+    failed = []
+    skipped = 0
+    for fp in files:
+        fname = os.path.basename(fp)
+        spec = json.load(open(fp, encoding="utf-8"))
+        for tc in spec.get("tests", []):
+            desc = f"{fname}:{tc.get('description', '')}"
+            c_bson = tc.get("canonical_bson")
+            if not tc.get("valid", False) or not c_bson:
+                skipped += 1
+                continue
+            r1 = cli.call(op="bson_hex_to_canonical", hex=c_bson)
+            if not r1["ok"]:
+                failed.append((desc, f"hex_to_canonical failed: {r1['error']}"))
+                continue
+            r2 = cli.call(op="bson_extjson_to_hex", json=r1["result"])
+            if not r2["ok"]:
+                failed.append((desc, f"extjson_to_hex failed: {r2['error']}"))
+                continue
+            if r2["result"].upper() != c_bson.upper():
+                failed.append((desc, f"roundtrip mismatch: got {r2['result']} want {c_bson}"))
+                continue
+            passed += 1
+    return passed, failed, skipped
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cli", default="/tmp/avant_mongo_spec_cli", help="Path to compiled spec_cli binary")
-    ap.add_argument("--suite", choices=["bson", "uri", "all"], default="all")
+    ap.add_argument("--suite", choices=["bson", "vector", "uri", "all"], default="all")
     args = ap.parse_args()
 
     cli = SpecClient(args.cli)
@@ -282,6 +312,11 @@ def main():
         if args.suite in ("bson", "all"):
             p, f, s = run_bson_corpus(cli)
             print(f"[BSON Corpus] passed={p} failed={len(f)} skipped={s}")
+            total_pass += p
+            total_fail.extend(f)
+        if args.suite in ("vector", "all"):
+            p, f, s = run_bson_binary_vector(cli)
+            print(f"[BSON Binary Vector] passed={p} failed={len(f)} skipped={s}")
             total_pass += p
             total_fail.extend(f)
         if args.suite in ("uri", "all"):
