@@ -2,6 +2,8 @@
 // Documents and options are exchanged as JSON / Extended JSON strings.
 // All blocking network calls release the GC safepoint via `blocking`.
 
+import std.gc
+
 lib MongoC {
   fun avant_mongo_connect(uri: String, with_apm: Int32): Ptr(Void)?
   fun avant_mongo_take_events(handle: Ptr(Void)): Ptr(UInt8)
@@ -458,6 +460,12 @@ pub class Client {
   handle: Ptr(Void)?
 
   fn initialize(self.handle) {
+    raw = self.handle
+    gc.finalize(self, () {
+      if h = raw {
+        MongoC.avant_mongo_client_destroy(h)
+      }
+    })
   }
 
   pub fn self.connect(uri: String): Client | MongoError {
@@ -484,6 +492,7 @@ pub class Client {
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if h = self.handle {
       self.handle = nil
       MongoC.avant_mongo_client_destroy(h)
