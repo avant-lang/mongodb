@@ -3,6 +3,7 @@
 // URI Options, and Unified CRUD).
 
 import mongo
+import std.io
 import std.json
 
 struct Req {
@@ -710,6 +711,7 @@ fn main {
       } else _ {
         puts(err_resp(mongo.MongoError { msg: "invalid json request" }))
       }
+      io.flush_stdout()
     } else {
       break
     }

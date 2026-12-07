@@ -76,7 +76,7 @@ def has_unsupported_kms(kms):
 class SpecClient:
     def __init__(self, cli_bin):
         self.proc = subprocess.Popen(
-            ["stdbuf", "-oL", cli_bin],
+            [cli_bin],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
