@@ -97,6 +97,9 @@ void avant_mongo_str_free(void *s) {
 }
 
 static bson_t *parse_json_req(const char *json, int64_t len) {
+    if (json && len == 2 && json[0] == '{' && json[1] == '}') {
+        return bson_new();
+    }
     bson_error_t err;
     bson_t *doc = bson_new_from_json((const uint8_t *)json, (ssize_t)len, &err);
     if (!doc) {
@@ -145,29 +148,45 @@ static bson_t *parse_json_opt(const char *json, int64_t len, int *had_err) {
 
 /* ==================== BSON Corpus Helpers ==================== */
 
-static int hex_nibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
+static const int8_t g_hex_lut[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+     0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
+    -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+};
+
+static inline int hex_nibble(char c) {
+    return g_hex_lut[(uint8_t)c];
 }
 
-static uint8_t *decode_hex(const char *hex, int64_t len, size_t *out_len) {
-    if (!hex || len < 0 || (len % 2) != 0) {
+static uint8_t *decode_hex_buf(const char *hex, int64_t len, uint8_t *stack_buf, size_t stack_cap, size_t *out_len) {
+    if (!hex || len < 0 || (len & 1) != 0) {
         set_err("invalid hex string");
         return NULL;
     }
-    size_t n = (size_t)(len / 2);
-    uint8_t *buf = (uint8_t *)malloc(n > 0 ? n : 1);
+    size_t n = (size_t)(len >> 1);
+    uint8_t *buf = (stack_buf && n <= stack_cap) ? stack_buf : (uint8_t *)malloc(n > 0 ? n : 1);
     if (!buf) {
         set_err("out of memory");
         return NULL;
     }
     for (size_t i = 0; i < n; i++) {
-        int hi = hex_nibble(hex[i * 2]);
-        int lo = hex_nibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) {
-            free(buf);
+        int8_t hi = g_hex_lut[(uint8_t)hex[i * 2]];
+        int8_t lo = g_hex_lut[(uint8_t)hex[i * 2 + 1]];
+        if ((hi | lo) < 0) {
+            if (buf != stack_buf) free(buf);
             set_err("invalid hex character");
             return NULL;
         }
@@ -175,6 +194,10 @@ static uint8_t *decode_hex(const char *hex, int64_t len, size_t *out_len) {
     }
     *out_len = n;
     return buf;
+}
+
+static uint8_t *decode_hex(const char *hex, int64_t len, size_t *out_len) {
+    return decode_hex_buf(hex, len, NULL, 0, out_len);
 }
 
 static char *encode_hex_upper(const uint8_t *data, size_t len) {
@@ -189,25 +212,26 @@ static char *encode_hex_upper(const uint8_t *data, size_t len) {
 }
 
 static char *bson_hex_to_extjson(const char *hex, int64_t len, int relaxed) {
+    uint8_t stack_buf[4096];
     size_t blen = 0;
-    uint8_t *bytes = decode_hex(hex, len, &blen);
+    uint8_t *bytes = decode_hex_buf(hex, len, stack_buf, sizeof(stack_buf), &blen);
     if (!bytes) return NULL;
     bson_t b;
     if (!bson_init_static(&b, bytes, blen)) {
-        free(bytes);
+        if (bytes != stack_buf) free(bytes);
         set_err("invalid bson document length or trailing bytes");
         return NULL;
     }
     size_t err_off = 0;
     if (!bson_validate(&b, BSON_VALIDATE_UTF8 | BSON_VALIDATE_UTF8_ALLOW_NULL, &err_off)) {
-        free(bytes);
+        if (bytes != stack_buf) free(bytes);
         set_err("invalid bson document");
         return NULL;
     }
     char *out = relaxed
         ? bson_as_relaxed_extended_json(&b, NULL)
         : bson_as_canonical_extended_json(&b, NULL);
-    free(bytes);
+    if (bytes != stack_buf) free(bytes);
     if (!out) {
         set_err("failed to format extended json");
         return NULL;
@@ -843,7 +867,7 @@ char *avant_mongo_insert_many(void *coll, const char *wrapped_json, int64_t wlen
         return NULL;
     }
     size_t cap = 16, n = 0;
-    bson_t **docs = (bson_t **)malloc(cap * sizeof(bson_t *));
+    bson_t *vals = (bson_t *)malloc(cap * sizeof(bson_t));
     while (bson_iter_next(&arr)) {
         if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) continue;
         const uint8_t *data = NULL;
@@ -851,16 +875,18 @@ char *avant_mongo_insert_many(void *coll, const char *wrapped_json, int64_t wlen
         bson_iter_document(&arr, &dlen, &data);
         if (n == cap) {
             cap *= 2;
-            docs = (bson_t **)realloc(docs, cap * sizeof(bson_t *));
+            vals = (bson_t *)realloc(vals, cap * sizeof(bson_t));
         }
-        docs[n++] = bson_new_from_data(data, dlen);
+        bson_init_static(&vals[n++], data, dlen);
     }
-    bson_destroy(wrap);
+    const bson_t **docs = (const bson_t **)malloc((n > 0 ? n : 1) * sizeof(bson_t *));
+    for (size_t i = 0; i < n; i++) docs[i] = &vals[i];
     bson_t reply;
     bson_error_t err;
-    bool ok = mongoc_collection_insert_many((mongoc_collection_t *)coll, (const bson_t **)docs, n, opts, &reply, &err);
-    for (size_t i = 0; i < n; i++) bson_destroy(docs[i]);
+    bool ok = mongoc_collection_insert_many((mongoc_collection_t *)coll, docs, n, opts, &reply, &err);
     free(docs);
+    free(vals);
+    bson_destroy(wrap);
     if (opts) bson_destroy(opts);
     if (!ok) {
         set_last_reply_bson(&reply);
