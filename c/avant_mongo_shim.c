@@ -348,8 +348,20 @@ static char *try_encode_code_with_nul(const char *json, int64_t len) {
     if (!code) { free(key); return NULL; }
 
     int has_scope = (strstr(json, "\"$scope\"") != NULL);
-    /* Build raw BSON document */
-    uint8_t out[4096];
+    /* Build raw BSON document with dynamic allocation (no fixed stack buffer overflow) */
+    size_t extra = has_scope ? (4u + 1u + 1u + 4u + 4u + 1u + 5u + 1u) : (4u + 1u + 1u + 4u + 1u + 1u);
+    if (klen > (size_t)UINT32_MAX - extra || clen > (size_t)UINT32_MAX - extra - klen) {
+        free(key);
+        free(code);
+        return NULL;
+    }
+    size_t need = extra + klen + clen;
+    uint8_t *out = (uint8_t *)malloc(need);
+    if (!out) {
+        free(key);
+        free(code);
+        return NULL;
+    }
     size_t pos = 4;
     if (!has_scope) {
         out[pos++] = 0x0D;
@@ -375,7 +387,9 @@ static char *try_encode_code_with_nul(const char *json, int64_t len) {
     memcpy(out, &total, 4);
     free(key);
     free(code);
-    return encode_hex_upper(out, pos);
+    char *hex = encode_hex_upper(out, pos);
+    free(out);
+    return hex;
 }
 
 char *avant_bson_extjson_to_hex(const char *json, int64_t len) {
