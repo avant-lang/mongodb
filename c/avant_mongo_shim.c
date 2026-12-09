@@ -616,6 +616,9 @@ static void on_cmd_started(const mongoc_apm_command_started_t *ev) {
 
 void *avant_mongo_connect(const char *uri_str, int32_t with_apm) {
     ensure_init();
+    if (!validate_proxy_options(uri_str)) {
+        return NULL;
+    }
     bson_error_t err;
     mongoc_uri_t *uri = mongoc_uri_new_with_error(uri_str, &err);
     if (!uri) {
@@ -629,6 +632,11 @@ void *avant_mongo_connect(const char *uri_str, int32_t with_apm) {
         return NULL;
     }
     AvantMongoClient *ac = (AvantMongoClient *)calloc(1, sizeof(AvantMongoClient));
+    if (!ac) {
+        mongoc_client_destroy(client);
+        set_err("out of memory");
+        return NULL;
+    }
     ac->client = client;
     pthread_mutex_init(&ac->mu, NULL);
     if (with_apm) {
@@ -671,6 +679,10 @@ void *avant_mongo_get_collection(void *handle, const char *db, const char *coll,
     if (opts_json && olen > 0) {
         int oerr = 0;
         bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
+        if (oerr) {
+            mongoc_collection_destroy(c);
+            return NULL;
+        }
         if (opts) {
             bson_iter_t it;
             if (bson_iter_init_find(&it, opts, "writeConcern") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
@@ -1702,7 +1714,13 @@ char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int
         return NULL;
     }
     size_t cap = 4096, len = 0;
+    const size_t max_download = 64u * 1024u * 1024u;
     uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        mongoc_stream_destroy(stream);
+        set_err("out of memory");
+        return NULL;
+    }
     uint8_t tmp[4096];
     while (1) {
         ssize_t r = mongoc_stream_read(stream, tmp, sizeof(tmp), 1, -1);
@@ -1714,9 +1732,24 @@ char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int
             return NULL;
         }
         if (r == 0) break;
+        if ((size_t)r > max_download || len > max_download - (size_t)r) {
+            mongoc_stream_destroy(stream);
+            free(buf);
+            set_err("GridFS download exceeds 64 MiB limit");
+            return NULL;
+        }
         if (len + (size_t)r > cap) {
-            while (cap < len + (size_t)r) cap *= 2;
-            buf = (uint8_t *)realloc(buf, cap);
+            size_t new_cap = cap;
+            while (new_cap < len + (size_t)r) new_cap *= 2;
+            uint8_t *nbuf = (uint8_t *)realloc(buf, new_cap);
+            if (!nbuf) {
+                mongoc_stream_destroy(stream);
+                free(buf);
+                set_err("out of memory");
+                return NULL;
+            }
+            buf = nbuf;
+            cap = new_cap;
         }
         memcpy(buf + len, tmp, (size_t)r);
         len += (size_t)r;

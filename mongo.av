@@ -11,7 +11,7 @@ lib MongoC {
   fun avant_mongo_last_reply: Ptr(UInt8)
   fun avant_mongo_str_free(s: Ptr(UInt8))
   fun avant_mongo_client_destroy(client: Ptr(Void))
-  fun avant_mongo_get_collection(client: Ptr(Void), db: String, coll: String, opts_json: String, olen: Int): Ptr(Void)
+  fun avant_mongo_get_collection(client: Ptr(Void), db: String, coll: String, opts_json: String, olen: Int): Ptr(Void)?
   fun avant_mongo_collection_destroy(coll: Ptr(Void))
   fun avant_bson_hex_to_canonical(hex: String, len: Int): Ptr(UInt8)?
   fun avant_bson_hex_to_relaxed(hex: String, len: Int): Ptr(UInt8)?
@@ -120,15 +120,25 @@ pub fn parse_uri(uri: String): String | MongoError {
 
 pub class Collection {
   handle: Ptr(Void)?
+  client: Client
 
-  fn initialize(self.handle) {
+  fn initialize(self.handle, self.client) {
+    raw = self.handle
+    cl = self.client
+    gc.finalize(self, () {
+      _ = cl
+      if h = raw {
+        MongoC.avant_mongo_collection_destroy(h)
+      }
+    })
   }
 
   pub fn is_closed: Bool {
-    self.handle.is_nil()
+    self.handle.is_nil() || self.client.is_closed()
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if h = self.handle {
       self.handle = nil
       MongoC.avant_mongo_collection_destroy(h)
@@ -312,7 +322,7 @@ pub class Collection {
   pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
     h = self.handle ?? return MongoError { msg: "collection closed" }
     if cs = MongoC.avant_mongo_coll_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
-      return ChangeStream.new(cs)
+      return ChangeStream.new(cs, self.client)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
@@ -320,12 +330,21 @@ pub class Collection {
 
 pub class Session {
   handle: Ptr(Void)?
+  client: Client
 
-  fn initialize(self.handle) {
+  fn initialize(self.handle, self.client) {
+    raw = self.handle
+    cl = self.client
+    gc.finalize(self, () {
+      _ = cl
+      if h = raw {
+        MongoC.avant_mongo_session_destroy(h)
+      }
+    })
   }
 
   pub fn is_closed: Bool {
-    self.handle.is_nil()
+    self.handle.is_nil() || self.client.is_closed()
   }
 
   pub fn id: Int {
@@ -360,6 +379,7 @@ pub class Session {
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if h = self.handle {
       self.handle = nil
       MongoC.avant_mongo_session_destroy(h)
@@ -369,12 +389,21 @@ pub class Session {
 
 pub class ChangeStream {
   handle: Ptr(Void)?
+  client: Client
 
-  fn initialize(self.handle) {
+  fn initialize(self.handle, self.client) {
+    raw = self.handle
+    cl = self.client
+    gc.finalize(self, () {
+      _ = cl
+      if h = raw {
+        MongoC.avant_mongo_cs_destroy(h)
+      }
+    })
   }
 
   pub fn is_closed: Bool {
-    self.handle.is_nil()
+    self.handle.is_nil() || self.client.is_closed()
   }
 
   pub fn next: String? | MongoError {
@@ -399,6 +428,7 @@ pub class ChangeStream {
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if h = self.handle {
       self.handle = nil
       MongoC.avant_mongo_cs_destroy(h)
@@ -408,12 +438,21 @@ pub class ChangeStream {
 
 pub class GridFSBucket {
   handle: Ptr(Void)?
+  client: Client
 
-  fn initialize(self.handle) {
+  fn initialize(self.handle, self.client) {
+    raw = self.handle
+    cl = self.client
+    gc.finalize(self, () {
+      _ = cl
+      if h = raw {
+        MongoC.avant_mongo_gridfs_destroy(h)
+      }
+    })
   }
 
   pub fn is_closed: Bool {
-    self.handle.is_nil()
+    self.handle.is_nil() || self.client.is_closed()
   }
 
   pub fn upload_hex(filename: String, data_hex: String, opts_json: String = ""): String | MongoError {
@@ -449,6 +488,7 @@ pub class GridFSBucket {
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if h = self.handle {
       self.handle = nil
       MongoC.avant_mongo_gridfs_destroy(h)
@@ -501,7 +541,10 @@ pub class Client {
 
   pub fn collection(db: String, name: String, opts_json: String = ""): Collection | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
-    return Collection.new(MongoC.avant_mongo_get_collection(h, db, name, opts_json, opts_json.size))
+    if col = MongoC.avant_mongo_get_collection(h, db, name, opts_json, opts_json.size) {
+      return Collection.new(col, self)
+    }
+    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
 
   pub fn run_command(db: String, cmd_json: String): String | MongoError {
@@ -528,7 +571,7 @@ pub class Client {
   pub fn start_session(opts_json: String = ""): Session | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
     if s = MongoC.avant_mongo_start_session(h, opts_json, opts_json.size) {
-      return Session.new(s)
+      return Session.new(s, self)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
@@ -536,7 +579,7 @@ pub class Client {
   pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
     if cs = MongoC.avant_mongo_client_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
-      return ChangeStream.new(cs)
+      return ChangeStream.new(cs, self)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
@@ -544,7 +587,7 @@ pub class Client {
   pub fn database_watch(db: String, pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
     if cs = MongoC.avant_mongo_db_watch(h, db, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
-      return ChangeStream.new(cs)
+      return ChangeStream.new(cs, self)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
@@ -552,7 +595,7 @@ pub class Client {
   pub fn gridfs_bucket(db: String, opts_json: String = ""): GridFSBucket | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
     if b = MongoC.avant_mongo_gridfs_new(h, db, opts_json, opts_json.size) {
-      return GridFSBucket.new(b)
+      return GridFSBucket.new(b, self)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
@@ -602,7 +645,7 @@ pub class Client {
   pub fn client_encryption(kv_db: String, kv_coll: String, kms_providers_json: String): ClientEncryption | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
     if ce = MongoC.avant_mongo_ce_new(h, kv_db, kv_coll, kms_providers_json, kms_providers_json.size) {
-      return ClientEncryption.new(ce)
+      return ClientEncryption.new(ce, self)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
@@ -610,15 +653,25 @@ pub class Client {
 
 pub class ClientEncryption {
   handle: Ptr(Void)?
+  client: Client
 
-  fn initialize(self.handle) {
+  fn initialize(self.handle, self.client) {
+    raw = self.handle
+    cl = self.client
+    gc.finalize(self, () {
+      _ = cl
+      if h = raw {
+        MongoC.avant_mongo_ce_destroy(h)
+      }
+    })
   }
 
   pub fn is_closed: Bool {
-    self.handle.is_nil()
+    self.handle.is_nil() || self.client.is_closed()
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if h = self.handle {
       self.handle = nil
       MongoC.avant_mongo_ce_destroy(h)
