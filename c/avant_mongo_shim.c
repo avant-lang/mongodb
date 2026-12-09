@@ -672,6 +672,7 @@ typedef struct {
 typedef struct {
     mongoc_change_stream_t *cs;
     AvantMongoClient *owner;
+    int sess_slot;
 } AvantMongoChangeStream;
 
 typedef struct {
@@ -1741,8 +1742,9 @@ void avant_mongo_session_destroy(void *sh) {
 
 /* ==================== Change Streams ==================== */
 
-static void *check_cs_init(mongoc_change_stream_t *cs, AvantMongoClient *owner) {
+static void *check_cs_init(mongoc_change_stream_t *cs, AvantMongoClient *owner, int sess_slot) {
     if (!cs) {
+        release_session_slot(sess_slot);
         set_err("failed to create change stream");
         return NULL;
     }
@@ -1752,17 +1754,20 @@ static void *check_cs_init(mongoc_change_stream_t *cs, AvantMongoClient *owner) 
         set_last_reply_bson(err_doc);
         set_err(err.message);
         mongoc_change_stream_destroy(cs);
+        release_session_slot(sess_slot);
         return NULL;
     }
     AvantMongoChangeStream *acs = (AvantMongoChangeStream *)malloc(sizeof(AvantMongoChangeStream));
     if (!acs) {
         mongoc_change_stream_destroy(cs);
+        release_session_slot(sess_slot);
         set_err("out of memory");
         return NULL;
     }
     client_retain(owner);
     acs->cs = cs;
     acs->owner = owner;
+    acs->sess_slot = sess_slot;
     return acs;
 }
 
@@ -1776,9 +1781,7 @@ void *avant_mongo_coll_watch(void *coll, const char *pipe_json, int64_t plen, co
     mongoc_change_stream_t *cs = mongoc_collection_watch(col->coll, pipe, opts);
     bson_destroy(pipe);
     if (opts) bson_destroy(opts);
-    void *res = check_cs_init(cs, col->owner);
-    release_session_slot(sess_slot);
-    return res;
+    return check_cs_init(cs, col->owner, sess_slot);
 }
 
 void *avant_mongo_db_watch(void *handle, const char *db_name, const char *pipe_json, int64_t plen, const char *opts_json, int64_t olen) {
@@ -1793,9 +1796,7 @@ void *avant_mongo_db_watch(void *handle, const char *db_name, const char *pipe_j
     mongoc_database_destroy(db);
     bson_destroy(pipe);
     if (opts) bson_destroy(opts);
-    void *res = check_cs_init(cs, ac);
-    release_session_slot(sess_slot);
-    return res;
+    return check_cs_init(cs, ac, sess_slot);
 }
 
 void *avant_mongo_client_watch(void *handle, const char *pipe_json, int64_t plen, const char *opts_json, int64_t olen) {
@@ -1808,9 +1809,7 @@ void *avant_mongo_client_watch(void *handle, const char *pipe_json, int64_t plen
     mongoc_change_stream_t *cs = mongoc_client_watch(ac->client, pipe, opts);
     bson_destroy(pipe);
     if (opts) bson_destroy(opts);
-    void *res = check_cs_init(cs, ac);
-    release_session_slot(sess_slot);
-    return res;
+    return check_cs_init(cs, ac, sess_slot);
 }
 
 /* Returns: JSON string on event, "" (empty string) on no-event-yet, NULL on error. */
@@ -1844,6 +1843,7 @@ void avant_mongo_cs_destroy(void *cs_ptr) {
     if (!cs_ptr) return;
     AvantMongoChangeStream *acs = (AvantMongoChangeStream *)cs_ptr;
     mongoc_change_stream_destroy(acs->cs);
+    release_session_slot(acs->sess_slot);
     client_release(acs->owner);
     free(acs);
 }
