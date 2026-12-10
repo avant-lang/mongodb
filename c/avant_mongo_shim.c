@@ -1650,45 +1650,138 @@ char *avant_mongo_bulk_write(void *coll, const char *wrapped_json, int64_t wlen,
             bson_t doc; bson_init_static(&doc, d, dl);
             added = mongoc_bulk_operation_insert_with_opts(bulk, &doc, NULL, &err);
         } else if (strcmp(op, "updateOne") == 0 || strcmp(op, "updateMany") == 0 || strcmp(op, "replaceOne") == 0) {
+            bool is_replace = (strcmp(op, "replaceOne") == 0);
+            bool has_filter = false, has_upd = false, has_rep = false;
             bson_t filter = BSON_INITIALIZER, upd = BSON_INITIALIZER, bopts = BSON_INITIALIZER;
             bson_iter_t fi;
             if (bson_iter_init(&fi, &opdoc)) {
                 while (bson_iter_next(&fi)) {
                     const char *k = bson_iter_key(&fi);
-                    if (strcmp(k, "filter") == 0 && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                    if (strcmp(k, "filter") == 0) {
+                        if (!BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                            bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                            mongoc_bulk_operation_destroy(bulk);
+                            release_session_slot(sess_slot);
+                            bson_destroy(wrap);
+                            set_err("bulk_write filter must be a document");
+                            return NULL;
+                        }
                         const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
                         bson_destroy(&filter); bson_init_static(&filter, d, dl);
-                    } else if ((strcmp(k, "update") == 0 || strcmp(k, "replacement") == 0) && (BSON_ITER_HOLDS_DOCUMENT(&fi) || BSON_ITER_HOLDS_ARRAY(&fi))) {
+                        has_filter = true;
+                    } else if (strcmp(k, "update") == 0) {
+                        if (is_replace) {
+                            bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                            mongoc_bulk_operation_destroy(bulk);
+                            release_session_slot(sess_slot);
+                            bson_destroy(wrap);
+                            set_err("bulk_write replaceOne does not accept update");
+                            return NULL;
+                        }
+                        if (!(BSON_ITER_HOLDS_DOCUMENT(&fi) || BSON_ITER_HOLDS_ARRAY(&fi))) {
+                            bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                            mongoc_bulk_operation_destroy(bulk);
+                            release_session_slot(sess_slot);
+                            bson_destroy(wrap);
+                            set_err("bulk_write update must be a document or array");
+                            return NULL;
+                        }
                         const uint8_t *d; uint32_t dl;
                         if (BSON_ITER_HOLDS_ARRAY(&fi)) bson_iter_array(&fi, &dl, &d);
                         else bson_iter_document(&fi, &dl, &d);
                         bson_destroy(&upd); bson_init_static(&upd, d, dl);
+                        has_upd = true;
+                    } else if (strcmp(k, "replacement") == 0) {
+                        if (!is_replace) {
+                            bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                            mongoc_bulk_operation_destroy(bulk);
+                            release_session_slot(sess_slot);
+                            bson_destroy(wrap);
+                            set_err("bulk_write update operation does not accept replacement");
+                            return NULL;
+                        }
+                        if (!BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                            bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                            mongoc_bulk_operation_destroy(bulk);
+                            release_session_slot(sess_slot);
+                            bson_destroy(wrap);
+                            set_err("bulk_write replacement must be a document");
+                            return NULL;
+                        }
+                        const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
+                        bson_destroy(&upd); bson_init_static(&upd, d, dl);
+                        has_rep = true;
                     } else {
                         bson_append_iter(&bopts, k, -1, &fi);
                     }
                 }
+            }
+            if (!has_filter) {
+                bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                mongoc_bulk_operation_destroy(bulk);
+                release_session_slot(sess_slot);
+                bson_destroy(wrap);
+                set_err("bulk_write operation requires filter document");
+                return NULL;
+            }
+            if (!is_replace && !has_upd) {
+                bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                mongoc_bulk_operation_destroy(bulk);
+                release_session_slot(sess_slot);
+                bson_destroy(wrap);
+                set_err("bulk_write update operation requires update document or array");
+                return NULL;
+            }
+            if (is_replace && !has_rep) {
+                bson_destroy(&bopts); bson_destroy(&filter); bson_destroy(&upd);
+                mongoc_bulk_operation_destroy(bulk);
+                release_session_slot(sess_slot);
+                bson_destroy(wrap);
+                set_err("bulk_write replaceOne requires replacement document");
+                return NULL;
             }
             if (strcmp(op, "updateOne") == 0) added = mongoc_bulk_operation_update_one_with_opts(bulk, &filter, &upd, &bopts, &err);
             else if (strcmp(op, "updateMany") == 0) added = mongoc_bulk_operation_update_many_with_opts(bulk, &filter, &upd, &bopts, &err);
             else added = mongoc_bulk_operation_replace_one_with_opts(bulk, &filter, &upd, &bopts, &err);
             bson_destroy(&bopts);
+            bson_destroy(&filter);
+            bson_destroy(&upd);
         } else if (strcmp(op, "deleteOne") == 0 || strcmp(op, "deleteMany") == 0) {
+            bool has_filter = false;
             bson_t filter = BSON_INITIALIZER, bopts = BSON_INITIALIZER;
             bson_iter_t fi;
             if (bson_iter_init(&fi, &opdoc)) {
                 while (bson_iter_next(&fi)) {
                     const char *k = bson_iter_key(&fi);
-                    if (strcmp(k, "filter") == 0 && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                    if (strcmp(k, "filter") == 0) {
+                        if (!BSON_ITER_HOLDS_DOCUMENT(&fi)) {
+                            bson_destroy(&bopts); bson_destroy(&filter);
+                            mongoc_bulk_operation_destroy(bulk);
+                            release_session_slot(sess_slot);
+                            bson_destroy(wrap);
+                            set_err("bulk_write filter must be a document");
+                            return NULL;
+                        }
                         const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
                         bson_destroy(&filter); bson_init_static(&filter, d, dl);
+                        has_filter = true;
                     } else {
                         bson_append_iter(&bopts, k, -1, &fi);
                     }
                 }
             }
+            if (!has_filter) {
+                bson_destroy(&bopts); bson_destroy(&filter);
+                mongoc_bulk_operation_destroy(bulk);
+                release_session_slot(sess_slot);
+                bson_destroy(wrap);
+                set_err("bulk_write delete operation requires filter document");
+                return NULL;
+            }
             if (strcmp(op, "deleteOne") == 0) added = mongoc_bulk_operation_remove_one_with_opts(bulk, &filter, &bopts, &err);
             else added = mongoc_bulk_operation_remove_many_with_opts(bulk, &filter, &bopts, &err);
             bson_destroy(&bopts);
+            bson_destroy(&filter);
         } else {
             mongoc_bulk_operation_destroy(bulk);
             release_session_slot(sess_slot);
@@ -2330,17 +2423,47 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
             bson_t doc; bson_init_static(&doc, d, dl);
             ok = mongoc_bulkwrite_append_insertone(bw, ns, &doc, NULL, &err);
         } else if (strcmp(op, "updateOne") == 0 || strcmp(op, "updateMany") == 0) {
+            bool has_filter = false, has_upd = false;
             bson_t filter = BSON_INITIALIZER, upd = BSON_INITIALIZER;
             bson_iter_t fi;
+            if (bson_iter_init_find(&fi, &mdoc, "replacement")) {
+                bson_destroy(&filter); bson_destroy(&upd);
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite update operation does not accept replacement");
+                return NULL;
+            }
             if (bson_iter_init_find(&fi, &mdoc, "filter") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
                 const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
                 bson_destroy(&filter); bson_init_static(&filter, d, dl);
+                has_filter = true;
+            }
+            if (!has_filter) {
+                bson_destroy(&filter); bson_destroy(&upd);
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite update operation requires filter document");
+                return NULL;
             }
             if (bson_iter_init_find(&fi, &mdoc, "update") && (BSON_ITER_HOLDS_DOCUMENT(&fi) || BSON_ITER_HOLDS_ARRAY(&fi))) {
                 const uint8_t *d; uint32_t dl;
                 if (BSON_ITER_HOLDS_ARRAY(&fi)) bson_iter_array(&fi, &dl, &d);
                 else bson_iter_document(&fi, &dl, &d);
                 bson_destroy(&upd); bson_init_static(&upd, d, dl);
+                has_upd = true;
+            }
+            if (!has_upd) {
+                bson_destroy(&filter); bson_destroy(&upd);
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite update operation requires update document or array");
+                return NULL;
             }
             if (strcmp(op, "updateOne") == 0) {
                 mongoc_bulkwrite_updateoneopts_t *uo = mongoc_bulkwrite_updateoneopts_new();
@@ -2380,16 +2503,48 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
                 ok = mongoc_bulkwrite_append_updatemany(bw, ns, &filter, &upd, uo, &err);
                 mongoc_bulkwrite_updatemanyopts_destroy(uo);
             }
+            bson_destroy(&filter);
+            bson_destroy(&upd);
         } else if (strcmp(op, "replaceOne") == 0) {
+            bool has_filter = false, has_rep = false;
             bson_t filter = BSON_INITIALIZER, rep = BSON_INITIALIZER;
             bson_iter_t fi;
+            if (bson_iter_init_find(&fi, &mdoc, "update")) {
+                bson_destroy(&filter); bson_destroy(&rep);
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite replaceOne does not accept update");
+                return NULL;
+            }
             if (bson_iter_init_find(&fi, &mdoc, "filter") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
                 const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
                 bson_destroy(&filter); bson_init_static(&filter, d, dl);
+                has_filter = true;
+            }
+            if (!has_filter) {
+                bson_destroy(&filter); bson_destroy(&rep);
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite replaceOne requires filter document");
+                return NULL;
             }
             if (bson_iter_init_find(&fi, &mdoc, "replacement") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
                 const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
                 bson_destroy(&rep); bson_init_static(&rep, d, dl);
+                has_rep = true;
+            }
+            if (!has_rep) {
+                bson_destroy(&filter); bson_destroy(&rep);
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite replaceOne requires replacement document");
+                return NULL;
             }
             mongoc_bulkwrite_replaceoneopts_t *ro = mongoc_bulkwrite_replaceoneopts_new();
             if (bson_iter_init_find(&fi, &mdoc, "upsert") && BSON_ITER_HOLDS_BOOL(&fi)) mongoc_bulkwrite_replaceoneopts_set_upsert(ro, bson_iter_bool(&fi));
@@ -2406,12 +2561,25 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
             }
             ok = mongoc_bulkwrite_append_replaceone(bw, ns, &filter, &rep, ro, &err);
             mongoc_bulkwrite_replaceoneopts_destroy(ro);
+            bson_destroy(&filter);
+            bson_destroy(&rep);
         } else if (strcmp(op, "deleteOne") == 0 || strcmp(op, "deleteMany") == 0) {
+            bool has_filter = false;
             bson_t filter = BSON_INITIALIZER;
             bson_iter_t fi;
             if (bson_iter_init_find(&fi, &mdoc, "filter") && BSON_ITER_HOLDS_DOCUMENT(&fi)) {
                 const uint8_t *d; uint32_t dl; bson_iter_document(&fi, &dl, &d);
                 bson_destroy(&filter); bson_init_static(&filter, d, dl);
+                has_filter = true;
+            }
+            if (!has_filter) {
+                bson_destroy(&filter);
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite delete operation requires filter document");
+                return NULL;
             }
             if (strcmp(op, "deleteOne") == 0) {
                 mongoc_bulkwrite_deleteoneopts_t *do1 = mongoc_bulkwrite_deleteoneopts_new();
@@ -2434,6 +2602,7 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
                 ok = mongoc_bulkwrite_append_deletemany(bw, ns, &filter, dom, &err);
                 mongoc_bulkwrite_deletemanyopts_destroy(dom);
             }
+            bson_destroy(&filter);
         } else {
             mongoc_bulkwriteopts_destroy(bwopts);
             mongoc_bulkwrite_destroy(bw);

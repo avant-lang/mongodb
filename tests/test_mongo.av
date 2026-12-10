@@ -1652,6 +1652,73 @@ fn main {
       nil
     })
 
+    t.test("bulk_write and client.bulk_write reject missing or wrong-typed filter/update/replacement", () {
+      if c = mongo.connect_with_apm(uri) {
+        defer c.close()
+        _ = c.ping()
+        _ = c.take_events()
+
+        if coll = c.collection("app", "users") {
+          defer coll.close()
+
+          // Collection bulk_write: missing / wrong-typed filter, update, replacement, and mismatched keys
+          bad_coll_reqs = [
+            ("coll deleteMany missing filter", "{\"requests\": [{\"deleteMany\": {}}]}"),
+            ("coll deleteMany null filter", "{\"requests\": [{\"deleteMany\": {\"filter\": null}}]}"),
+            ("coll deleteOne string filter", "{\"requests\": [{\"deleteOne\": {\"filter\": \"all\"}}]}"),
+            ("coll updateOne missing update", "{\"requests\": [{\"updateOne\": {\"filter\": {}}}]}"),
+            ("coll updateOne missing filter", "{\"requests\": [{\"updateOne\": {\"update\": {\"$set\": {\"a\": 1}}}}]}"),
+            ("coll updateOne null filter", "{\"requests\": [{\"updateOne\": {\"filter\": null, \"update\": {\"$set\": {\"a\": 1}}}}]}"),
+            ("coll updateOne string update", "{\"requests\": [{\"updateOne\": {\"filter\": {}, \"update\": \"bad\"}}]}"),
+            ("coll updateMany rejects replacement", "{\"requests\": [{\"updateMany\": {\"filter\": {}, \"replacement\": {\"a\": 1}}}]}"),
+            ("coll replaceOne missing replacement", "{\"requests\": [{\"replaceOne\": {\"filter\": {}}}]}"),
+            ("coll replaceOne string replacement", "{\"requests\": [{\"replaceOne\": {\"filter\": {}, \"replacement\": \"bad\"}}]}"),
+            ("coll replaceOne array replacement", "{\"requests\": [{\"replaceOne\": {\"filter\": {}, \"replacement\": [{\"a\": 1}]}}]}"),
+            ("coll replaceOne rejects update", "{\"requests\": [{\"replaceOne\": {\"filter\": {}, \"update\": {\"$set\": {\"a\": 1}}}}]}")
+          ]
+          for (label, req_json) in bad_coll_reqs {
+            if _ = coll.bulk_write(req_json) {
+              t.check(false, "${label} expected error")
+            } else e {
+              t.check(e.message().size > 0, "${label} rejected")
+            }
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Client bulk_write: missing / wrong-typed filter, update, replacement, and mismatched keys
+        bad_client_models = [
+          ("client deleteMany missing filter", "{\"models\": [{\"deleteMany\": {\"namespace\": \"app.users\"}}]}"),
+          ("client deleteMany null filter", "{\"models\": [{\"deleteMany\": {\"namespace\": \"app.users\", \"filter\": null}}]}"),
+          ("client deleteOne int filter", "{\"models\": [{\"deleteOne\": {\"namespace\": \"app.users\", \"filter\": 1}}]}"),
+          ("client updateOne missing update", "{\"models\": [{\"updateOne\": {\"namespace\": \"app.users\", \"filter\": {}}}]}"),
+          ("client updateOne missing filter", "{\"models\": [{\"updateOne\": {\"namespace\": \"app.users\", \"update\": {\"$set\": {\"a\": 1}}}}]}"),
+          ("client updateMany rejects replacement", "{\"models\": [{\"updateMany\": {\"namespace\": \"app.users\", \"filter\": {}, \"replacement\": {\"a\": 1}}}]}"),
+          ("client replaceOne missing replacement", "{\"models\": [{\"replaceOne\": {\"namespace\": \"app.users\", \"filter\": {}}}]}"),
+          ("client replaceOne string replacement", "{\"models\": [{\"replaceOne\": {\"namespace\": \"app.users\", \"filter\": {}, \"replacement\": \"bad\"}}]}"),
+          ("client replaceOne rejects update", "{\"models\": [{\"replaceOne\": {\"namespace\": \"app.users\", \"filter\": {}, \"update\": {\"$set\": {\"a\": 1}}}}]}")
+        ]
+        for (label, model_json) in bad_client_models {
+          if _ = c.bulk_write(model_json) {
+            t.check(false, "${label} expected error")
+          } else e {
+            t.check(e.message().size > 0, "${label} rejected")
+          }
+        }
+
+        // Confirm none of the rejected bulk operations sent any delete/update/bulkWrite command to the server
+        if ev = c.take_events() {
+          t.check(!ev.contains("delete") && !ev.contains("update") && !ev.contains("bulkWrite"), "rejected bulk writes sent zero write commands")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
     stop_ch.send(1)
     if wake = net.TcpConn.connect("127.0.0.1", port) {
       wake.close()
