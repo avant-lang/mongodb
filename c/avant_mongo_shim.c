@@ -1311,7 +1311,18 @@ char *avant_mongo_find_and_modify(void *coll, const char *filter_json, int64_t f
                 } else if (strcmp(k, "bypassDocumentValidation") == 0 && BSON_ITER_HOLDS_BOOL(&it)) {
                     mongoc_find_and_modify_opts_set_bypass_document_validation(fopts, bson_iter_bool(&it));
                 } else if (strcmp(k, "maxTimeMS") == 0 && BSON_ITER_HOLDS_INT(&it)) {
-                    mongoc_find_and_modify_opts_set_max_time_ms(fopts, (uint32_t)bson_iter_as_int64(&it));
+                    int64_t mt = bson_iter_as_int64(&it);
+                    if (mt < 0 || mt > (int64_t)UINT32_MAX) {
+                        bson_destroy(&extra);
+                        mongoc_find_and_modify_opts_destroy(fopts);
+                        bson_destroy(filter);
+                        if (upd) bson_destroy(upd);
+                        if (opts_doc) bson_destroy(opts_doc);
+                        release_session_slot(sess_slot);
+                        set_err("invalid maxTimeMS");
+                        return NULL;
+                    }
+                    mongoc_find_and_modify_opts_set_max_time_ms(fopts, (uint32_t)mt);
                 } else {
                     bson_append_iter(&extra, k, -1, &it);
                 }
