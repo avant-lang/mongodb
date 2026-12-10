@@ -1,4 +1,5 @@
 import mongo
+import std.gc
 import std.net
 import std.sync
 import std.testing
@@ -103,6 +104,15 @@ fn bson_f_i64(b: Buf, key: String, v: Int) {
   b.push_i64_le(v)
 }
 
+fn bson_f_bin(b: Buf, key: String, data: Bytes) {
+  b.push_byte(5)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_i32_le(data.size)
+  b.push_byte(0)
+  b.push_bytes(data)
+}
+
 fn read_exact(conn: net.TcpConn, n: Int): Bytes? {
   buf = Buf.new()
   while buf.size < n {
@@ -173,16 +183,16 @@ fn build_hello_doc: Bytes {
   bson_doc(f)
 }
 
-fn build_cursor_reply(ns: String, docs: Array(Bytes)): Bytes {
+fn build_cursor_reply_with_id(ns: String, cursor_id: Int, batch_key: String, docs: Array(Bytes)): Bytes {
   arr_f = Buf.new()
   for i in 0..docs.size {
     bson_f_doc(arr_f, "${i}", docs[i])
   }
   arr_b = bson_doc(arr_f)
   cur_f = Buf.new()
-  bson_f_i64(cur_f, "id", 0)
+  bson_f_i64(cur_f, "id", cursor_id)
   bson_f_str(cur_f, "ns", ns)
-  bson_f_arr(cur_f, "firstBatch", arr_b)
+  bson_f_arr(cur_f, batch_key, arr_b)
   cur_b = bson_doc(cur_f)
   top = Buf.new()
   bson_f_doc(top, "cursor", cur_b)
@@ -190,8 +200,13 @@ fn build_cursor_reply(ns: String, docs: Array(Bytes)): Bytes {
   bson_doc(top)
 }
 
-fn serve_mongo(conn: net.TcpConn) {
+fn build_cursor_reply(ns: String, docs: Array(Bytes)): Bytes {
+  build_cursor_reply_with_id(ns, 0, "firstBatch", docs)
+}
+
+fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
   defer conn.close()
+  big_chunk_idx = 0
   while true {
     if hdr = read_exact(conn, 16) {
       msg_len = hdr.read_i32_le(0)
@@ -255,6 +270,24 @@ fn serve_mongo(conn: net.TcpConn) {
               } else _ {
                 send_op_msg(conn, req_id, build_cursor_reply("keyvault.datakeys", []))
               }
+            } else if body.to_s().contains("bigfs.files") {
+              d = Buf.new()
+              bson_f_i32(d, "_id", 1)
+              bson_f_i64(d, "length", 68157440)
+              bson_f_i32(d, "chunkSize", 1048576)
+              send_op_msg(conn, req_id, build_cursor_reply("app.bigfs.files", [bson_doc(d)]))
+            } else if body.to_s().contains("bigfs.chunks") {
+              big_chunk_idx = 0
+              docs: Array(Bytes) = []
+              for j in 0..4 {
+                d = Buf.new()
+                bson_f_i32(d, "files_id", 1)
+                bson_f_i32(d, "n", big_chunk_idx)
+                bson_f_bin(d, "data", big_chunk)
+                docs.push(bson_doc(d))
+                big_chunk_idx += 1
+              }
+              send_op_msg(conn, req_id, build_cursor_reply_with_id("app.bigfs.chunks", 4242, "firstBatch", docs))
             } else {
               d = Buf.new()
               bson_f_str(d, "name", "Ada")
@@ -263,6 +296,20 @@ fn serve_mongo(conn: net.TcpConn) {
               bson_f_i32(d, "chunkSize", 261120)
               send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
             }
+          } else if cmd == "getMore" {
+            docs: Array(Bytes) = []
+            rem = 65 - big_chunk_idx
+            n_batch = if rem > 4 { 4 } else { rem }
+            for j in 0..n_batch {
+              d = Buf.new()
+              bson_f_i32(d, "files_id", 1)
+              bson_f_i32(d, "n", big_chunk_idx)
+              bson_f_bin(d, "data", big_chunk)
+              docs.push(bson_doc(d))
+              big_chunk_idx += 1
+            }
+            next_id = if big_chunk_idx < 65 { 4242 } else { 0 }
+            send_op_msg(conn, req_id, build_cursor_reply_with_id("app.bigfs.chunks", next_id, "nextBatch", docs))
           } else if cmd == "listCollections" {
             d = Buf.new()
             bson_f_str(d, "name", "users")
@@ -291,7 +338,7 @@ fn serve_mongo(conn: net.TcpConn) {
             bson_f_i32(f, "nErrors", 0)
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
-          } else if cmd == "commitTransaction" || cmd == "abortTransaction" || cmd == "createIndexes" || cmd == "dropIndexes" || cmd == "create" || cmd == "endSessions" {
+          } else if cmd == "commitTransaction" || cmd == "abortTransaction" || cmd == "createIndexes" || cmd == "dropIndexes" || cmd == "create" || cmd == "endSessions" || cmd == "killCursors" {
             f = Buf.new()
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
@@ -317,6 +364,21 @@ fn serve_mongo(conn: net.TcpConn) {
       break
     }
   }
+}
+
+fn make_detached_collection(uri: String): mongo.Collection | mongo.MongoError {
+  c = mongo.connect(uri)?
+  c.collection("app", "users")
+}
+
+fn alloc_unclosed_handles(c: mongo.Client, kms_local: String): Bool {
+  ok = true
+  if _ = c.collection("app", "users") { } else _ { ok = false }
+  if _ = c.start_session() { } else _ { ok = false }
+  if _ = c.watch() { } else _ { ok = false }
+  if _ = c.gridfs_bucket("app") { } else _ { ok = false }
+  if _ = c.client_encryption("keyvault", "datakeys", kms_local) { } else _ { ok = false }
+  ok
 }
 
 fn main {
@@ -369,17 +431,30 @@ fn main {
     nil
   })
 
+  big_buf = Buf.new()
+  kib = Buf.new()
+  for i in 0..1024 {
+    kib.push_byte(0)
+  }
+  kib_bytes = kib.to_bytes()
+  for i in 0..1024 {
+    big_buf.push_bytes(kib_bytes)
+  }
+  big_chunk = big_buf.to_bytes()
+
   port_ch = sync.Channel(Int).new(1)
   stop_ch = sync.Channel(Int).new(1)
   server = spawn {
     if listener = net.TcpListener.listen("127.0.0.1", 0) {
       port_ch.send(listener.port())
-      for i in 0..2 {
-        if conn = listener.accept() {
-          serve_mongo(conn)
+      while true {
+        if _ = stop_ch.try_recv() {
+          break
         }
+        if conn = listener.accept(50) {
+          serve_mongo(conn, big_chunk)
+        } else _ { }
       }
-      _ = stop_ch.recv()
       listener.close()
     } else _ {
       port_ch.send(0)
@@ -950,7 +1025,521 @@ fn main {
       nil
     })
 
+    t.test("hardening: proxy URI validation and BSON $code NUL scoping", () {
+      // Proxy URI validation: reject invalid proxyPort and proxyUsername without proxyHost
+      if _ = mongo.connect("mongodb://127.0.0.1:27017/?proxyHost=127.0.0.1&proxyPort=99999") {
+        t.check(false, "proxyPort=99999 expected error")
+      } else e {
+        t.check(e.message().contains("proxyPort"), "connect rejects proxyPort=99999")
+      }
+      if _ = mongo.connect("mongodb://127.0.0.1:27017/?proxyUsername=alice") {
+        t.check(false, "proxyUsername without host expected error")
+      } else e {
+        t.check(e.message().size > 0, "connect rejects proxyUsername=alice")
+      }
+
+      // Multi-field doc and plain string with "$code" + NUL are not hijacked
+      if hex_multi = mongo.bson_extjson_to_hex("{\"a\": 1, \"b\": {\"$code\": \"x\\u0000y\"}}") {
+        if cj_multi = mongo.bson_hex_to_canonical(hex_multi) {
+          t.check(cj_multi.contains("\"a\""), "multi-field $code doc preserves other fields")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      if hex_plain = mongo.bson_extjson_to_hex("{\"s\": \"\\\"$code\\\" x\\u0000y\"}") {
+        if cj_plain = mongo.bson_hex_to_canonical(hex_plain) {
+          t.check(cj_plain.contains("\"s\" : \"") && !cj_plain.contains("\"$code\" :"), "plain string with $code and NUL not hijacked")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // $code with non-empty $scope does not drop $scope
+      if hex_scope = mongo.bson_extjson_to_hex("{\"c\": {\"$code\": \"x\\u0000y\", \"$scope\": {\"k\": 1}}}") {
+        if cj_scope = mongo.bson_hex_to_canonical(hex_scope) {
+          t.check(cj_scope.contains("\"$scope\"") && cj_scope.contains("\"k\""), "$code with non-empty $scope preserved")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Single-field {"$code": "a\u0000b"} preserves NUL cleanly
+      if hex_single = mongo.bson_extjson_to_hex("{\"c\": {\"$code\": \"a\\u0000b\"}}") {
+        if cj_single = mongo.bson_hex_to_canonical(hex_single) {
+          t.check(cj_single.contains("\"$code\"") && cj_single.contains("a\\u0000b"), "single-field $code preserves embedded NUL")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Embedded NUL in BSON element key rejected
+      if _ = mongo.bson_extjson_to_hex("{\"a\\u0000b\": {\"$code\": \"x\\u0000y\"}}") {
+        t.check(false, "NUL in BSON key expected error")
+      } else e {
+        t.check(e.message().size > 0, "NUL in BSON key rejected")
+      }
+      nil
+    })
+
+    t.test("hardening: handle lifetimes, refcounting, and GC finalization", () {
+      kms_local = "{\"local\":{\"key\":{\"$binary\":{\"base64\":\"Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk\",\"subType\":\"00\"}}}}"
+
+      // Child handles report is_closed() after client.close(), and closing client first then children does not UAF
+      if c = mongo.connect(uri) {
+        if coll = c.collection("app", "users") {
+          if sess = c.start_session() {
+            if cs = coll.watch("{\"pipeline\": []}") {
+              if bucket = c.gridfs_bucket("app") {
+                if ce = c.client_encryption("keyvault", "datakeys", kms_local) {
+                  t.check(!coll.is_closed() && !sess.is_closed() && !cs.is_closed() && !bucket.is_closed() && !ce.is_closed(), "all child handles open")
+                  c.close()
+                  t.check(c.is_closed(), "parent client closed first")
+                  t.check(coll.is_closed(), "coll is_closed after client.close")
+                  t.check(sess.is_closed(), "sess is_closed after client.close")
+                  t.check(cs.is_closed(), "cs is_closed after client.close")
+                  t.check(bucket.is_closed(), "bucket is_closed after client.close")
+                  t.check(ce.is_closed(), "ce is_closed after client.close")
+                  ce.close()
+                  bucket.close()
+                  cs.close()
+                  sess.close()
+                  coll.close()
+                  t.check(true, "closing child handles after client.close safe")
+                } else e {
+                  t.check(false, e.message())
+                }
+              } else e {
+                t.check(false, e.message())
+              }
+            } else e {
+              t.check(false, e.message())
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Dropping parent Client + gc.collect() while holding Collection keeps Collection alive
+      det_port_ch = sync.Channel(Int).new(1)
+      det_srv = spawn {
+        if ln = net.TcpListener.listen("127.0.0.1", 0) {
+          det_port_ch.send(ln.port())
+          if conn = ln.accept(5000) {
+            serve_mongo(conn, big_chunk)
+          } else _ { }
+          ln.close()
+        } else _ {
+          det_port_ch.send(0)
+        }
+        0
+      }
+      det_port = det_port_ch.recv() ?? 0
+      det_uri = "mongodb://127.0.0.1:${det_port}/?directConnection=true&serverSelectionTimeoutMS=2000"
+      if detached_coll = make_detached_collection(det_uri) {
+        gc.collect()
+        gc.collect()
+        gc.collect()
+        t.check(!detached_coll.is_closed(), "detached collection alive after gc")
+        if r = detached_coll.find("{}") {
+          t.check(r.contains("Ada"), "detached collection find ok after gc")
+        } else e {
+          t.check(false, e.message())
+        }
+        detached_coll.close()
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Unclosed child handles finalized cleanly by GC
+      if c = mongo.connect(uri) {
+        defer c.close()
+        t.check(alloc_unclosed_handles(c, kms_local), "allocated unclosed child handles")
+        gc.collect()
+        gc.collect()
+        gc.collect()
+        t.check(is_ok(c.ping()), "client healthy after unclosed child handle gc")
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("hardening: collection opts, GridFS 64 MiB cap, bounds, sessions, and ChangeStream", () {
+      if c = mongo.connect(uri) {
+        defer c.close()
+
+        // Propagate collection opts_json parse error
+        if _ = c.collection("app", "users", "{bad") {
+          t.check(false, "collection bad opts expected error")
+        } else e {
+          t.check(e.message().size > 0, "collection propagates opts_json parse error")
+        }
+
+        // GridFS download_hex rejects >64 MiB
+        if big_b = c.gridfs_bucket("app", "{\"bucketName\": \"bigfs\"}") {
+          defer big_b.close()
+          if _ = big_b.download_hex("{\"_id\": 1}") {
+            t.check(false, "gridfs >64 MiB expected error")
+          } else e {
+            t.check(e.message().contains("64 MiB"), "gridfs download_hex rejects >64 MiB")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        if coll = c.collection("app", "users") {
+          defer coll.close()
+
+          // maxTimeMS bounds (-1 and 4294967296) in find_one_and_update / find_one_and_delete
+          if _ = coll.find_one_and_update("{}", "{\"$set\": {\"a\": 1}}", "{\"maxTimeMS\": -1}") {
+            t.check(false, "foau maxTimeMS -1 expected error")
+          } else e {
+            t.check(e.message().contains("invalid maxTimeMS"), "foau rejects maxTimeMS -1")
+          }
+          if _ = coll.find_one_and_update("{}", "{\"$set\": {\"a\": 1}}", "{\"maxTimeMS\": 4294967296}") {
+            t.check(false, "foau maxTimeMS 4294967296 expected error")
+          } else e {
+            t.check(e.message().contains("invalid maxTimeMS"), "foau rejects maxTimeMS 4294967296")
+          }
+          if _ = coll.find_one_and_delete("{}", "{\"maxTimeMS\": -1}") {
+            t.check(false, "foad maxTimeMS -1 expected error")
+          } else e {
+            t.check(e.message().contains("invalid maxTimeMS"), "foad rejects maxTimeMS -1")
+          }
+          if _ = coll.find_one_and_delete("{}", "{\"maxTimeMS\": 4294967296}") {
+            t.check(false, "foad maxTimeMS 4294967296 expected error")
+          } else e {
+            t.check(e.message().contains("invalid maxTimeMS"), "foad rejects maxTimeMS 4294967296")
+          }
+
+          // writeConcern.w bounds (-1 and 2147483648) in get_collection, start_transaction, client.bulk_write
+          if _ = c.collection("app", "users", "{\"writeConcern\": {\"w\": -1}}") {
+            t.check(false, "get_collection w=-1 expected error")
+          } else e {
+            t.check(e.message().contains("invalid writeConcern.w"), "get_collection rejects writeConcern.w=-1")
+          }
+          if _ = c.collection("app", "users", "{\"writeConcern\": {\"w\": 2147483648}}") {
+            t.check(false, "get_collection w=2147483648 expected error")
+          } else e {
+            t.check(e.message().contains("invalid writeConcern.w"), "get_collection rejects writeConcern.w=2147483648")
+          }
+          if s_wc = c.start_session() {
+            defer s_wc.close()
+            t.check(err_msg(s_wc.start_transaction("{\"writeConcern\": {\"w\": -1}}")).contains("invalid writeConcern.w"), "start_transaction rejects writeConcern.w=-1")
+            t.check(err_msg(s_wc.start_transaction("{\"writeConcern\": {\"w\": 2147483648}}")).contains("invalid writeConcern.w"), "start_transaction rejects writeConcern.w=2147483648")
+          } else e {
+            t.check(false, e.message())
+          }
+          bw_models = "{\"models\": [{\"insertOne\": {\"namespace\": \"app.users\", \"document\": {\"x\": 1}}}]}"
+          if _ = c.bulk_write(bw_models, "{\"writeConcern\": {\"w\": -1}}") {
+            t.check(false, "client bulk_write w=-1 expected error")
+          } else e {
+            t.check(e.message().contains("invalid writeConcern.w"), "client bulk_write rejects writeConcern.w=-1")
+          }
+          if _ = c.bulk_write(bw_models, "{\"writeConcern\": {\"w\": 2147483648}}") {
+            t.check(false, "client bulk_write w=2147483648 expected error")
+          } else e {
+            t.check(e.message().contains("invalid writeConcern.w"), "client bulk_write rejects writeConcern.w=2147483648")
+          }
+
+          // $sessionId table hardening (closed, reused slot old gen, foreign client, non-int)
+          if s1 = c.start_session() {
+            sid1 = s1.id()
+            s1.close()
+            // (a) closed session rejected
+            if _ = coll.find("{}", "{\"$sessionId\": ${sid1}}") {
+              t.check(false, "closed session find expected error")
+            } else e {
+              t.check(e.message().contains("session"), "find rejects closed session")
+            }
+            if _ = c.run_command("admin", "{\"ping\": 1, \"$sessionId\": ${sid1}}") {
+              t.check(false, "closed session run_command expected error")
+            } else e {
+              t.check(e.message().contains("session"), "run_command rejects closed session")
+            }
+            if _ = c.bulk_write(bw_models, "{\"$sessionId\": ${sid1}}") {
+              t.check(false, "closed session bulk_write expected error")
+            } else e {
+              t.check(e.message().contains("session"), "bulk_write rejects closed session")
+            }
+
+            // (b) reused slot with old generation ID rejected
+            if s2 = c.start_session() {
+              defer s2.close()
+              sid2 = s2.id()
+              t.check((sid2 & 255) == (sid1 & 255) && sid2 != sid1, "session slot reused with new generation")
+              if _ = coll.find("{}", "{\"$sessionId\": ${sid1}}") {
+                t.check(false, "old gen session find expected error")
+              } else e {
+                t.check(e.message().contains("session"), "find rejects stale generation sessionId")
+              }
+              if _ = c.run_command("admin", "{\"ping\": 1, \"$sessionId\": ${sid1}}") {
+                t.check(false, "old gen session run_command expected error")
+              } else e {
+                t.check(e.message().contains("session"), "run_command rejects stale generation sessionId")
+              }
+              if _ = c.bulk_write(bw_models, "{\"$sessionId\": ${sid1}}") {
+                t.check(false, "old gen session bulk_write expected error")
+              } else e {
+                t.check(e.message().contains("session"), "bulk_write rejects stale generation sessionId")
+              }
+            } else e {
+              t.check(false, e.message())
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+
+          // (c) session belonging to a second Client rejected
+          other_port_ch = sync.Channel(Int).new(1)
+          other_srv = spawn {
+            if ln = net.TcpListener.listen("127.0.0.1", 0) {
+              other_port_ch.send(ln.port())
+              if conn = ln.accept(5000) {
+                serve_mongo(conn, big_chunk)
+              } else _ { }
+              ln.close()
+            } else _ {
+              other_port_ch.send(0)
+            }
+            0
+          }
+          other_port = other_port_ch.recv() ?? 0
+          other_uri = "mongodb://127.0.0.1:${other_port}/?directConnection=true&serverSelectionTimeoutMS=2000"
+          if c_other = mongo.connect(other_uri) {
+            defer c_other.close()
+            if s_other = c_other.start_session() {
+              defer s_other.close()
+              sid_other = s_other.id()
+              if _ = coll.find("{}", "{\"$sessionId\": ${sid_other}}") {
+                t.check(false, "foreign session find expected error")
+              } else e {
+                t.check(e.message().contains("session"), "find rejects foreign client session")
+              }
+              if _ = c.run_command("admin", "{\"ping\": 1, \"$sessionId\": ${sid_other}}") {
+                t.check(false, "foreign session run_command expected error")
+              } else e {
+                t.check(e.message().contains("session"), "run_command rejects foreign client session")
+              }
+              if _ = c.bulk_write(bw_models, "{\"$sessionId\": ${sid_other}}") {
+                t.check(false, "foreign session bulk_write expected error")
+              } else e {
+                t.check(e.message().contains("session"), "bulk_write rejects foreign client session")
+              }
+            } else e {
+              t.check(false, e.message())
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+          _ = other_srv.join()
+
+          // (d) non-int "$sessionId": "x" rejected across find, run_command, bulk_write
+          if _ = coll.find("{}", "{\"$sessionId\": \"x\"}") {
+            t.check(false, "non-int sessionId find expected error")
+          } else e {
+            t.check(e.message().contains("$sessionId"), "find rejects non-int $sessionId")
+          }
+          if _ = c.run_command("admin", "{\"ping\": 1, \"$sessionId\": \"x\"}") {
+            t.check(false, "non-int sessionId run_command expected error")
+          } else e {
+            t.check(e.message().contains("$sessionId"), "run_command rejects non-int $sessionId")
+          }
+          if _ = c.bulk_write(bw_models, "{\"$sessionId\": \"x\"}") {
+            t.check(false, "non-int sessionId bulk_write expected error")
+          } else e {
+            t.check(e.message().contains("$sessionId"), "bulk_write rejects non-int $sessionId")
+          }
+
+          // ChangeStream retains session ref across lifetime
+          if s_cs = c.start_session() {
+            if cs = coll.watch("{\"pipeline\": []}", "{\"$sessionId\": ${s_cs.id()}}") {
+              s_cs.close()
+              t.check(s_cs.is_closed(), "session closed while change stream active")
+              switch cs.next() {
+                case ev: String { t.check(ev.contains("admins"), "cs.next succeeds after session.close") }
+                else { t.check(false, "cs.next after session.close expected event") }
+              }
+              cs.close()
+              t.check(cs.is_closed(), "cs.close safe after session.close")
+            } else e {
+              s_cs.close()
+              t.check(false, e.message())
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("hardening: embedded NUL rejected across all 18 remaining C-string FFI parameters", () {
+      nul = "${chr(0)}"
+      kms_local = "{\"local\":{\"key\":{\"$binary\":{\"base64\":\"Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk\",\"subType\":\"00\"}}}}"
+      keyid_doc = "{\"v\":{\"$binary\":{\"base64\":\"bG9jYWxrZXlsb2NhbGtleQ==\",\"subType\":\"04\"}}}"
+
+      // 1. connect_with_apm
+      if _ = mongo.connect_with_apm("mongodb://127.0.0.1:27017/app${nul}?tls=true") {
+        t.check(false, "connect_with_apm NUL expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect_with_apm rejects NUL")
+      }
+
+      if c = mongo.connect(uri) {
+        defer c.close()
+
+        // 2. collection (db and name)
+        if _ = c.collection("a${nul}b", "users") {
+          t.check(false, "collection db NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "collection db rejects NUL")
+        }
+        if _ = c.collection("app", "u${nul}s") {
+          t.check(false, "collection name NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "collection name rejects NUL")
+        }
+
+        // 3. run_command
+        if _ = c.run_command("a${nul}b", "{\"ping\": 1}") {
+          t.check(false, "run_command db NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "run_command rejects NUL")
+        }
+
+        // 4. database_aggregate
+        if _ = c.database_aggregate("a${nul}b", "{\"pipeline\": []}") {
+          t.check(false, "database_aggregate db NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "database_aggregate rejects NUL")
+        }
+
+        // 5. database_watch
+        if _ = c.database_watch("a${nul}b") {
+          t.check(false, "database_watch db NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "database_watch rejects NUL")
+        }
+
+        // 6. gridfs_bucket
+        if _ = c.gridfs_bucket("a${nul}b") {
+          t.check(false, "gridfs_bucket db NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "gridfs_bucket rejects NUL")
+        }
+
+        // 7. set_server_api
+        t.check(err_msg(c.set_server_api("1${nul}")).contains("NUL"), "set_server_api rejects NUL")
+
+        // 8. create_collection (db and name)
+        t.check(err_msg(c.create_collection("a${nul}b", "x")).contains("NUL"), "create_collection db rejects NUL")
+        t.check(err_msg(c.create_collection("app", "x${nul}y")).contains("NUL"), "create_collection name rejects NUL")
+
+        // 9. list_collection_names
+        if _ = c.list_collection_names("a${nul}b") {
+          t.check(false, "list_collection_names NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "list_collection_names rejects NUL")
+        }
+
+        // 10. list_collections
+        if _ = c.list_collections("a${nul}b") {
+          t.check(false, "list_collections NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "list_collections rejects NUL")
+        }
+
+        // 11. client_encryption (kv_db and kv_coll)
+        if _ = c.client_encryption("k${nul}v", "datakeys", kms_local) {
+          t.check(false, "client_encryption kv_db NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "client_encryption kv_db rejects NUL")
+        }
+        if _ = c.client_encryption("keyvault", "d${nul}k", kms_local) {
+          t.check(false, "client_encryption kv_coll NUL expected error")
+        } else e {
+          t.check(e.message().contains("NUL"), "client_encryption kv_coll rejects NUL")
+        }
+
+        // 12-13. Collection: distinct, drop_index
+        if coll = c.collection("app", "users") {
+          defer coll.close()
+          if _ = coll.distinct("r${nul}ole", "{}") {
+            t.check(false, "distinct NUL expected error")
+          } else e {
+            t.check(e.message().contains("NUL"), "distinct rejects NUL")
+          }
+          t.check(err_msg(coll.drop_index("x${nul}_1")).contains("NUL"), "drop_index rejects NUL")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // 14. GridFSBucket: upload_hex
+        if b = c.gridfs_bucket("app") {
+          defer b.close()
+          if _ = b.upload_hex("a${nul}.txt", "4869") {
+            t.check(false, "upload_hex NUL expected error")
+          } else e {
+            t.check(e.message().contains("NUL"), "upload_hex rejects NUL")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // 15-18. ClientEncryption: create_data_key, get_key_by_alt_name, add_key_alt_name, remove_key_alt_name
+        if ce = c.client_encryption("keyvault", "datakeys", kms_local) {
+          defer ce.close()
+          if _ = ce.create_data_key("loc${nul}al") {
+            t.check(false, "create_data_key NUL expected error")
+          } else e {
+            t.check(e.message().contains("NUL"), "create_data_key rejects NUL")
+          }
+          if _ = ce.get_key_by_alt_name("alt${nul}1") {
+            t.check(false, "get_key_by_alt_name NUL expected error")
+          } else e {
+            t.check(e.message().contains("NUL"), "get_key_by_alt_name rejects NUL")
+          }
+          if _ = ce.add_key_alt_name(keyid_doc, "alt${nul}1") {
+            t.check(false, "add_key_alt_name NUL expected error")
+          } else e {
+            t.check(e.message().contains("NUL"), "add_key_alt_name rejects NUL")
+          }
+          if _ = ce.remove_key_alt_name(keyid_doc, "alt${nul}1") {
+            t.check(false, "remove_key_alt_name NUL expected error")
+          } else e {
+            t.check(e.message().contains("NUL"), "remove_key_alt_name rejects NUL")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
     stop_ch.send(1)
+    if wake = net.TcpConn.connect("127.0.0.1", port) {
+      wake.close()
+    } else _ { }
   } else {
     t.check(false, "server failed to bind")
   }
