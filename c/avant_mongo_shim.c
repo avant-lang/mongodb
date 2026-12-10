@@ -2130,7 +2130,7 @@ char *avant_mongo_gridfs_upload_hex(void *bucket, const char *filename, const ch
     bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
     if (oerr) { free(bytes); return NULL; }
     bson_value_t file_id;
-    bson_error_t err;
+    bson_error_t err = {0};
     mongoc_stream_t *stream = mongoc_gridfs_bucket_open_upload_stream(gfs->bucket, filename, opts, &file_id, &err);
     if (opts) bson_destroy(opts);
     if (!stream) {
@@ -2143,21 +2143,22 @@ char *avant_mongo_gridfs_upload_hex(void *bucket, const char *filename, const ch
         ssize_t w = mongoc_stream_write(stream, bytes + off, blen - off, -1);
         if (w <= 0) {
             err.message[0] = '\0';
-            mongoc_gridfs_bucket_stream_error(stream, &err);
+            bool has_err = mongoc_gridfs_bucket_stream_error(stream, &err);
             mongoc_stream_destroy(stream);
             bson_value_destroy(&file_id);
             free(bytes);
-            set_err(err.message[0] ? err.message : "gridfs upload write returned zero bytes");
+            set_err((has_err && err.message[0]) ? err.message : "gridfs upload write returned zero bytes");
             return NULL;
         }
         off += (size_t)w;
     }
     free(bytes);
     if (mongoc_stream_close(stream) != 0) {
-        mongoc_gridfs_bucket_stream_error(stream, &err);
+        err.message[0] = '\0';
+        bool has_err = mongoc_gridfs_bucket_stream_error(stream, &err);
         mongoc_stream_destroy(stream);
         bson_value_destroy(&file_id);
-        set_err(err.message);
+        set_err((has_err && err.message[0]) ? err.message : "gridfs stream close failed");
         return NULL;
     }
     mongoc_stream_destroy(stream);
@@ -2199,7 +2200,7 @@ char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int
         set_err("FileNotFound: query operator in file id");
         return NULL;
     }
-    bson_error_t err;
+    bson_error_t err = {0};
     mongoc_stream_t *stream = mongoc_gridfs_bucket_open_download_stream(((AvantMongoGridFS *)bucket)->bucket, val, &err);
     bson_destroy(id_doc);
     if (!stream) {
@@ -2218,10 +2219,11 @@ char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int
     while (1) {
         ssize_t r = mongoc_stream_read(stream, tmp, sizeof(tmp), 1, -1);
         if (r < 0) {
-            mongoc_gridfs_bucket_stream_error(stream, &err);
+            err.message[0] = '\0';
+            bool has_err = mongoc_gridfs_bucket_stream_error(stream, &err);
             mongoc_stream_destroy(stream);
             free(buf);
-            set_err(err.message);
+            set_err((has_err && err.message[0]) ? err.message : "gridfs stream read failed");
             return NULL;
         }
         if (r == 0) break;
