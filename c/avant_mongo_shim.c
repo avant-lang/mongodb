@@ -874,8 +874,17 @@ void *avant_mongo_get_collection(void *handle, const char *db, const char *coll,
                     while (bson_iter_next(&wi)) {
                         const char *k = bson_iter_key(&wi);
                         if (strcmp(k, "w") == 0) {
-                            if (BSON_ITER_HOLDS_INT(&wi)) mongoc_write_concern_set_w(wc, (int32_t)bson_iter_as_int64(&wi));
-                            else if (BSON_ITER_HOLDS_UTF8(&wi)) {
+                            if (BSON_ITER_HOLDS_INT(&wi)) {
+                                int64_t wv = bson_iter_as_int64(&wi);
+                                if (wv < 0 || wv > INT32_MAX) {
+                                    mongoc_write_concern_destroy(wc);
+                                    bson_destroy(opts);
+                                    mongoc_collection_destroy(c);
+                                    set_err("invalid writeConcern.w");
+                                    return NULL;
+                                }
+                                mongoc_write_concern_set_w(wc, (int32_t)wv);
+                            } else if (BSON_ITER_HOLDS_UTF8(&wi)) {
                                 const char *ws = bson_iter_utf8(&wi, NULL);
                                 if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
                                 else mongoc_write_concern_set_wtag(wc, ws);
@@ -1734,8 +1743,17 @@ int32_t avant_mongo_session_start_tx(void *sh, const char *opts_json, int64_t ol
                     while (bson_iter_next(&wi)) {
                         const char *k = bson_iter_key(&wi);
                         if (strcmp(k, "w") == 0) {
-                            if (BSON_ITER_HOLDS_INT(&wi)) mongoc_write_concern_set_w(wc, (int32_t)bson_iter_as_int64(&wi));
-                            else if (BSON_ITER_HOLDS_UTF8(&wi)) {
+                            if (BSON_ITER_HOLDS_INT(&wi)) {
+                                int64_t wv = bson_iter_as_int64(&wi);
+                                if (wv < 0 || wv > INT32_MAX) {
+                                    mongoc_write_concern_destroy(wc);
+                                    bson_destroy(od);
+                                    mongoc_transaction_opts_destroy(topts);
+                                    set_err("invalid writeConcern.w");
+                                    return -1;
+                                }
+                                mongoc_write_concern_set_w(wc, (int32_t)wv);
+                            } else if (BSON_ITER_HOLDS_UTF8(&wi)) {
                                 const char *ws = bson_iter_utf8(&wi, NULL);
                                 if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
                                 else mongoc_write_concern_set_wtag(wc, ws);
@@ -2181,7 +2199,18 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
                         while (bson_iter_next(&wi)) {
                             const char *wk = bson_iter_key(&wi);
                             if (strcmp(wk, "w") == 0 && BSON_ITER_HOLDS_INT(&wi)) {
-                                mongoc_write_concern_set_w(wc, (int32_t)bson_iter_as_int64(&wi));
+                                int64_t wv = bson_iter_as_int64(&wi);
+                                if (wv < 0 || wv > INT32_MAX) {
+                                    mongoc_write_concern_destroy(wc);
+                                    bson_destroy(opts_doc);
+                                    mongoc_bulkwriteopts_destroy(bwopts);
+                                    mongoc_bulkwrite_destroy(bw);
+                                    release_session_slot(bw_sess_slot);
+                                    bson_destroy(wrap);
+                                    set_err("invalid writeConcern.w");
+                                    return NULL;
+                                }
+                                mongoc_write_concern_set_w(wc, (int32_t)wv);
                             } else if (strcmp(wk, "w") == 0 && BSON_ITER_HOLDS_UTF8(&wi)) {
                                 const char *ws = bson_iter_utf8(&wi, NULL);
                                 if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
