@@ -327,19 +327,35 @@ char *avant_bson_hex_to_relaxed(const char *hex, int64_t len) {
 }
 
 static int has_legacy_numeric_date(const char *json, int64_t len) {
+    if (!json || len <= 0) return 0;
     const char *p = json;
     const char *end = json + len;
     while (p < end) {
-        const char *q = strstr(p, "\"$date\"");
-        if (!q || q >= end) break;
-        const char *r = q + 7;
-        while (r < end && (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n')) r++;
-        if (r < end && *r == ':') {
-            r++;
-            while (r < end && (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n')) r++;
-            if (r < end && ((*r >= '0' && *r <= '9') || *r == '-')) return 1;
+        if (*p != '"') {
+            p++;
+            continue;
         }
-        p = q + 7;
+        const char *content = p + 1;
+        p++;
+        while (p < end && *p != '"') {
+            if (*p == '\\') {
+                p += 2;
+                if (p > end) p = end;
+            } else {
+                p++;
+            }
+        }
+        size_t slen = (size_t)(p - content);
+        if (p < end && *p == '"') p++;
+        if (slen == 5 && memcmp(content, "$date", 5) == 0) {
+            const char *r = p;
+            while (r < end && (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n')) r++;
+            if (r < end && *r == ':') {
+                r++;
+                while (r < end && (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n')) r++;
+                if (r < end && ((*r >= '0' && *r <= '9') || *r == '-')) return 1;
+            }
+        }
     }
     return 0;
 }
@@ -858,6 +874,58 @@ void avant_mongo_client_destroy(void *handle) {
     client_release((AvantMongoClient *)handle);
 }
 
+static mongoc_write_concern_t *parse_write_concern_bson(const bson_iter_t *wc_it) {
+    bson_iter_t wi;
+    if (!BSON_ITER_HOLDS_DOCUMENT(wc_it) || !bson_iter_recurse(wc_it, &wi)) {
+        set_err("invalid writeConcern");
+        return NULL;
+    }
+    mongoc_write_concern_t *wc = mongoc_write_concern_new();
+    while (bson_iter_next(&wi)) {
+        const char *k = bson_iter_key(&wi);
+        if (strcmp(k, "w") == 0) {
+            if (BSON_ITER_HOLDS_INT(&wi)) {
+                int64_t wv = bson_iter_as_int64(&wi);
+                if (wv < 0 || wv > INT32_MAX) {
+                    mongoc_write_concern_destroy(wc);
+                    set_err("invalid writeConcern.w");
+                    return NULL;
+                }
+                mongoc_write_concern_set_w(wc, (int32_t)wv);
+            } else if (BSON_ITER_HOLDS_UTF8(&wi)) {
+                const char *ws = bson_iter_utf8(&wi, NULL);
+                if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
+                else mongoc_write_concern_set_wtag(wc, ws);
+            } else {
+                mongoc_write_concern_destroy(wc);
+                set_err("invalid writeConcern.w");
+                return NULL;
+            }
+        } else if (strcmp(k, "j") == 0 || strcmp(k, "journal") == 0) {
+            if (!BSON_ITER_HOLDS_BOOL(&wi)) {
+                mongoc_write_concern_destroy(wc);
+                set_err("invalid writeConcern.j");
+                return NULL;
+            }
+            mongoc_write_concern_set_journal(wc, bson_iter_bool(&wi));
+        } else if (strcmp(k, "wtimeoutMS") == 0 || strcmp(k, "wtimeout") == 0) {
+            if (!BSON_ITER_HOLDS_INT(&wi)) {
+                mongoc_write_concern_destroy(wc);
+                set_err("invalid writeConcern.wtimeoutMS");
+                return NULL;
+            }
+            int64_t wt = bson_iter_as_int64(&wi);
+            if (wt < 0) {
+                mongoc_write_concern_destroy(wc);
+                set_err("invalid writeConcern.wtimeoutMS");
+                return NULL;
+            }
+            mongoc_write_concern_set_wtimeout_int64(wc, wt);
+        }
+    }
+    return wc;
+}
+
 void *avant_mongo_get_collection(void *handle, const char *db, const char *coll, const char *opts_json, int64_t olen) {
     AvantMongoClient *ac = (AvantMongoClient *)handle;
     mongoc_collection_t *c = mongoc_client_get_collection(ac->client, db, coll);
@@ -870,37 +938,15 @@ void *avant_mongo_get_collection(void *handle, const char *db, const char *coll,
         }
         if (opts) {
             bson_iter_t it;
-            if (bson_iter_init_find(&it, opts, "writeConcern") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
-                bson_iter_t wi;
-                if (bson_iter_recurse(&it, &wi)) {
-                    mongoc_write_concern_t *wc = mongoc_write_concern_new();
-                    while (bson_iter_next(&wi)) {
-                        const char *k = bson_iter_key(&wi);
-                        if (strcmp(k, "w") == 0) {
-                            if (BSON_ITER_HOLDS_INT(&wi)) {
-                                int64_t wv = bson_iter_as_int64(&wi);
-                                if (wv < 0 || wv > INT32_MAX) {
-                                    mongoc_write_concern_destroy(wc);
-                                    bson_destroy(opts);
-                                    mongoc_collection_destroy(c);
-                                    set_err("invalid writeConcern.w");
-                                    return NULL;
-                                }
-                                mongoc_write_concern_set_w(wc, (int32_t)wv);
-                            } else if (BSON_ITER_HOLDS_UTF8(&wi)) {
-                                const char *ws = bson_iter_utf8(&wi, NULL);
-                                if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
-                                else mongoc_write_concern_set_wtag(wc, ws);
-                            }
-                        } else if ((strcmp(k, "j") == 0 || strcmp(k, "journal") == 0) && BSON_ITER_HOLDS_BOOL(&wi)) {
-                            mongoc_write_concern_set_journal(wc, bson_iter_bool(&wi));
-                        } else if ((strcmp(k, "wtimeoutMS") == 0 || strcmp(k, "wtimeout") == 0) && BSON_ITER_HOLDS_INT(&wi)) {
-                            mongoc_write_concern_set_wtimeout_int64(wc, bson_iter_as_int64(&wi));
-                        }
-                    }
-                    mongoc_collection_set_write_concern(c, wc);
-                    mongoc_write_concern_destroy(wc);
+            if (bson_iter_init_find(&it, opts, "writeConcern")) {
+                mongoc_write_concern_t *wc = parse_write_concern_bson(&it);
+                if (!wc) {
+                    bson_destroy(opts);
+                    mongoc_collection_destroy(c);
+                    return NULL;
                 }
+                mongoc_collection_set_write_concern(c, wc);
+                mongoc_write_concern_destroy(wc);
             }
             if (bson_iter_init_find(&it, opts, "readConcern") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
                 bson_iter_t ri;
@@ -1130,7 +1176,14 @@ char *avant_mongo_insert_many(void *coll, const char *wrapped_json, int64_t wlen
         return NULL;
     }
     while (bson_iter_next(&arr)) {
-        if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) continue;
+        if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) {
+            free(vals);
+            release_session_slot(sess_slot);
+            bson_destroy(wrap);
+            if (opts) bson_destroy(opts);
+            set_err("insert_many documents must be objects");
+            return NULL;
+        }
         const uint8_t *data = NULL;
         uint32_t dlen = 0;
         bson_iter_document(&arr, &dlen, &data);
@@ -1561,9 +1614,21 @@ char *avant_mongo_bulk_write(void *coll, const char *wrapped_json, int64_t wlen,
     }
     bson_error_t err;
     while (bson_iter_next(&arr)) {
-        if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) continue;
+        if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) {
+            mongoc_bulk_operation_destroy(bulk);
+            release_session_slot(sess_slot);
+            bson_destroy(wrap);
+            set_err("bulk_write request must be an object");
+            return NULL;
+        }
         bson_iter_t req_it;
-        if (!bson_iter_recurse(&arr, &req_it) || !bson_iter_next(&req_it) || !BSON_ITER_HOLDS_DOCUMENT(&req_it)) continue;
+        if (!bson_iter_recurse(&arr, &req_it) || !bson_iter_next(&req_it) || !BSON_ITER_HOLDS_DOCUMENT(&req_it)) {
+            mongoc_bulk_operation_destroy(bulk);
+            release_session_slot(sess_slot);
+            bson_destroy(wrap);
+            set_err("bulk_write request must contain an operation object");
+            return NULL;
+        }
         const char *op = bson_iter_key(&req_it);
         const uint8_t *odata; uint32_t odata_len;
         bson_iter_document(&req_it, &odata_len, &odata);
@@ -1573,12 +1638,17 @@ char *avant_mongo_bulk_write(void *coll, const char *wrapped_json, int64_t wlen,
         bool added = true;
         if (strcmp(op, "insertOne") == 0) {
             bson_iter_t di;
-            if (bson_iter_init_find(&di, &opdoc, "document") && BSON_ITER_HOLDS_DOCUMENT(&di)) {
-                const uint8_t *d; uint32_t dl;
-                bson_iter_document(&di, &dl, &d);
-                bson_t doc; bson_init_static(&doc, d, dl);
-                added = mongoc_bulk_operation_insert_with_opts(bulk, &doc, NULL, &err);
+            if (!bson_iter_init_find(&di, &opdoc, "document") || !BSON_ITER_HOLDS_DOCUMENT(&di)) {
+                mongoc_bulk_operation_destroy(bulk);
+                release_session_slot(sess_slot);
+                bson_destroy(wrap);
+                set_err("bulk_write insertOne requires document object");
+                return NULL;
             }
+            const uint8_t *d; uint32_t dl;
+            bson_iter_document(&di, &dl, &d);
+            bson_t doc; bson_init_static(&doc, d, dl);
+            added = mongoc_bulk_operation_insert_with_opts(bulk, &doc, NULL, &err);
         } else if (strcmp(op, "updateOne") == 0 || strcmp(op, "updateMany") == 0 || strcmp(op, "replaceOne") == 0) {
             bson_t filter = BSON_INITIALIZER, upd = BSON_INITIALIZER, bopts = BSON_INITIALIZER;
             bson_iter_t fi;
@@ -1619,6 +1689,12 @@ char *avant_mongo_bulk_write(void *coll, const char *wrapped_json, int64_t wlen,
             if (strcmp(op, "deleteOne") == 0) added = mongoc_bulk_operation_remove_one_with_opts(bulk, &filter, &bopts, &err);
             else added = mongoc_bulk_operation_remove_many_with_opts(bulk, &filter, &bopts, &err);
             bson_destroy(&bopts);
+        } else {
+            mongoc_bulk_operation_destroy(bulk);
+            release_session_slot(sess_slot);
+            bson_destroy(wrap);
+            set_err("unknown bulk_write operation");
+            return NULL;
         }
         if (!added) {
             mongoc_bulk_operation_destroy(bulk);
@@ -1739,35 +1815,15 @@ int32_t avant_mongo_session_start_tx(void *sh, const char *opts_json, int64_t ol
                     mongoc_read_concern_destroy(rc);
                 }
             }
-            if (bson_iter_init_find(&it, od, "writeConcern") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
-                bson_iter_t wi;
-                if (bson_iter_recurse(&it, &wi)) {
-                    mongoc_write_concern_t *wc = mongoc_write_concern_new();
-                    while (bson_iter_next(&wi)) {
-                        const char *k = bson_iter_key(&wi);
-                        if (strcmp(k, "w") == 0) {
-                            if (BSON_ITER_HOLDS_INT(&wi)) {
-                                int64_t wv = bson_iter_as_int64(&wi);
-                                if (wv < 0 || wv > INT32_MAX) {
-                                    mongoc_write_concern_destroy(wc);
-                                    bson_destroy(od);
-                                    mongoc_transaction_opts_destroy(topts);
-                                    set_err("invalid writeConcern.w");
-                                    return -1;
-                                }
-                                mongoc_write_concern_set_w(wc, (int32_t)wv);
-                            } else if (BSON_ITER_HOLDS_UTF8(&wi)) {
-                                const char *ws = bson_iter_utf8(&wi, NULL);
-                                if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
-                                else mongoc_write_concern_set_wtag(wc, ws);
-                            }
-                        } else if ((strcmp(k, "j") == 0 || strcmp(k, "journal") == 0) && BSON_ITER_HOLDS_BOOL(&wi)) {
-                            mongoc_write_concern_set_journal(wc, bson_iter_bool(&wi));
-                        }
-                    }
-                    mongoc_transaction_opts_set_write_concern(topts, wc);
-                    mongoc_write_concern_destroy(wc);
+            if (bson_iter_init_find(&it, od, "writeConcern")) {
+                mongoc_write_concern_t *wc = parse_write_concern_bson(&it);
+                if (!wc) {
+                    bson_destroy(od);
+                    mongoc_transaction_opts_destroy(topts);
+                    return -1;
                 }
+                mongoc_transaction_opts_set_write_concern(topts, wc);
+                mongoc_write_concern_destroy(wc);
             }
             if (bson_iter_init_find(&it, od, "readPreference") && BSON_ITER_HOLDS_DOCUMENT(&it)) {
                 bson_iter_t rpi;
@@ -1992,12 +2048,13 @@ char *avant_mongo_gridfs_upload_hex(void *bucket, const char *filename, const ch
     size_t off = 0;
     while (off < blen) {
         ssize_t w = mongoc_stream_write(stream, bytes + off, blen - off, -1);
-        if (w < 0) {
+        if (w <= 0) {
+            err.message[0] = '\0';
             mongoc_gridfs_bucket_stream_error(stream, &err);
             mongoc_stream_destroy(stream);
             bson_value_destroy(&file_id);
             free(bytes);
-            set_err(err.message);
+            set_err(err.message[0] ? err.message : "gridfs upload write returned zero bytes");
             return NULL;
         }
         off += (size_t)w;
@@ -2195,34 +2252,18 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
                     mongoc_bulkwriteopts_set_let(bwopts, &ldoc);
                 } else if (strcmp(k, "comment") == 0) {
                     mongoc_bulkwriteopts_set_comment(bwopts, bson_iter_value(&oi));
-                } else if (strcmp(k, "writeConcern") == 0 && BSON_ITER_HOLDS_DOCUMENT(&oi)) {
-                    bson_iter_t wi;
-                    if (bson_iter_recurse(&oi, &wi)) {
-                        mongoc_write_concern_t *wc = mongoc_write_concern_new();
-                        while (bson_iter_next(&wi)) {
-                            const char *wk = bson_iter_key(&wi);
-                            if (strcmp(wk, "w") == 0 && BSON_ITER_HOLDS_INT(&wi)) {
-                                int64_t wv = bson_iter_as_int64(&wi);
-                                if (wv < 0 || wv > INT32_MAX) {
-                                    mongoc_write_concern_destroy(wc);
-                                    bson_destroy(opts_doc);
-                                    mongoc_bulkwriteopts_destroy(bwopts);
-                                    mongoc_bulkwrite_destroy(bw);
-                                    release_session_slot(bw_sess_slot);
-                                    bson_destroy(wrap);
-                                    set_err("invalid writeConcern.w");
-                                    return NULL;
-                                }
-                                mongoc_write_concern_set_w(wc, (int32_t)wv);
-                            } else if (strcmp(wk, "w") == 0 && BSON_ITER_HOLDS_UTF8(&wi)) {
-                                const char *ws = bson_iter_utf8(&wi, NULL);
-                                if (strcmp(ws, "majority") == 0) mongoc_write_concern_set_w(wc, MONGOC_WRITE_CONCERN_W_MAJORITY);
-                                else mongoc_write_concern_set_wtag(wc, ws);
-                            }
-                        }
-                        mongoc_bulkwriteopts_set_writeconcern(bwopts, wc);
-                        mongoc_write_concern_destroy(wc);
+                } else if (strcmp(k, "writeConcern") == 0) {
+                    mongoc_write_concern_t *wc = parse_write_concern_bson(&oi);
+                    if (!wc) {
+                        bson_destroy(opts_doc);
+                        mongoc_bulkwriteopts_destroy(bwopts);
+                        mongoc_bulkwrite_destroy(bw);
+                        release_session_slot(bw_sess_slot);
+                        bson_destroy(wrap);
+                        return NULL;
                     }
+                    mongoc_bulkwriteopts_set_writeconcern(bwopts, wc);
+                    mongoc_write_concern_destroy(wc);
                 }
             }
         }
@@ -2241,9 +2282,23 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
 
     bson_error_t err;
     while (bson_iter_next(&arr)) {
-        if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) continue;
+        if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) {
+            mongoc_bulkwriteopts_destroy(bwopts);
+            mongoc_bulkwrite_destroy(bw);
+            release_session_slot(bw_sess_slot);
+            bson_destroy(wrap);
+            set_err("clientBulkWrite model must be an object");
+            return NULL;
+        }
         bson_iter_t mi;
-        if (!bson_iter_recurse(&arr, &mi) || !bson_iter_next(&mi) || !BSON_ITER_HOLDS_DOCUMENT(&mi)) continue;
+        if (!bson_iter_recurse(&arr, &mi) || !bson_iter_next(&mi) || !BSON_ITER_HOLDS_DOCUMENT(&mi)) {
+            mongoc_bulkwriteopts_destroy(bwopts);
+            mongoc_bulkwrite_destroy(bw);
+            release_session_slot(bw_sess_slot);
+            bson_destroy(wrap);
+            set_err("clientBulkWrite model must contain an operation object");
+            return NULL;
+        }
         const char *op = bson_iter_key(&mi);
         const uint8_t *mdata; uint32_t mlen;
         bson_iter_document(&mi, &mlen, &mdata);
@@ -2253,7 +2308,7 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
         if (!bson_iter_init_find(&nsi, &mdoc, "namespace") || !BSON_ITER_HOLDS_UTF8(&nsi)) {
             mongoc_bulkwriteopts_destroy(bwopts);
             mongoc_bulkwrite_destroy(bw);
-    release_session_slot(bw_sess_slot);
+            release_session_slot(bw_sess_slot);
             bson_destroy(wrap);
             set_err("clientBulkWrite model missing namespace");
             return NULL;
@@ -2263,11 +2318,17 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
 
         if (strcmp(op, "insertOne") == 0) {
             bson_iter_t di;
-            if (bson_iter_init_find(&di, &mdoc, "document") && BSON_ITER_HOLDS_DOCUMENT(&di)) {
-                const uint8_t *d; uint32_t dl; bson_iter_document(&di, &dl, &d);
-                bson_t doc; bson_init_static(&doc, d, dl);
-                ok = mongoc_bulkwrite_append_insertone(bw, ns, &doc, NULL, &err);
+            if (!bson_iter_init_find(&di, &mdoc, "document") || !BSON_ITER_HOLDS_DOCUMENT(&di)) {
+                mongoc_bulkwriteopts_destroy(bwopts);
+                mongoc_bulkwrite_destroy(bw);
+                release_session_slot(bw_sess_slot);
+                bson_destroy(wrap);
+                set_err("clientBulkWrite insertOne requires document object");
+                return NULL;
             }
+            const uint8_t *d; uint32_t dl; bson_iter_document(&di, &dl, &d);
+            bson_t doc; bson_init_static(&doc, d, dl);
+            ok = mongoc_bulkwrite_append_insertone(bw, ns, &doc, NULL, &err);
         } else if (strcmp(op, "updateOne") == 0 || strcmp(op, "updateMany") == 0) {
             bson_t filter = BSON_INITIALIZER, upd = BSON_INITIALIZER;
             bson_iter_t fi;
@@ -2373,6 +2434,13 @@ char *avant_mongo_client_bulk_write(void *handle, const char *wrapped_json, int6
                 ok = mongoc_bulkwrite_append_deletemany(bw, ns, &filter, dom, &err);
                 mongoc_bulkwrite_deletemanyopts_destroy(dom);
             }
+        } else {
+            mongoc_bulkwriteopts_destroy(bwopts);
+            mongoc_bulkwrite_destroy(bw);
+            release_session_slot(bw_sess_slot);
+            bson_destroy(wrap);
+            set_err("unknown clientBulkWrite operation");
+            return NULL;
         }
         if (!ok) {
             mongoc_bulkwriteopts_destroy(bwopts);

@@ -1536,6 +1536,122 @@ fn main {
       nil
     })
 
+    t.test("hardening: Extended JSON string $date, bulk/insert_many validation, and writeConcern parity", () {
+      // 1. String containing "$date": 123 accepted by Extended JSON, while real legacy numeric $date is rejected
+      if hex_str_date = mongo.bson_extjson_to_hex("{\"note\": \"literal \\\"$date\\\": 123 inside string\"}") {
+        if cj_str_date = mongo.bson_hex_to_canonical(hex_str_date) {
+          t.check(cj_str_date.contains("$date") && cj_str_date.contains("123"), "string containing \"$date\": 123 accepted by Extended JSON")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      if _ = mongo.bson_extjson_to_hex("{\"ts\": {\"$date\": 123456}}") {
+        t.check(false, "legacy numeric $date expected error")
+      } else e {
+        t.check(e.message().size > 0, "real legacy numeric $date key still rejected")
+      }
+
+      if c = mongo.connect(uri) {
+        defer c.close()
+
+        if coll = c.collection("app", "users") {
+          defer coll.close()
+
+          // 2. insert_many rejects non-document elements
+          if _ = coll.insert_many("{\"documents\": [{\"a\": 1}, 42]}") {
+            t.check(false, "insert_many non-document element expected error")
+          } else e {
+            t.check(e.message().contains("must be objects"), "insert_many rejects non-document element")
+          }
+
+          // 3. bulk_write rejects non-object, malformed, and unknown operations
+          if _ = coll.bulk_write("{\"requests\": [123]}") {
+            t.check(false, "bulk_write non-object request expected error")
+          } else e {
+            t.check(e.message().size > 0, "bulk_write rejects non-object request")
+          }
+          if _ = coll.bulk_write("{\"requests\": [{\"insertOne\": 123}]}") {
+            t.check(false, "bulk_write malformed operation expected error")
+          } else e {
+            t.check(e.message().size > 0, "bulk_write rejects malformed operation")
+          }
+          if _ = coll.bulk_write("{\"requests\": [{\"bogusOp\": {\"a\": 1}}]}") {
+            t.check(false, "bulk_write unknown operation expected error")
+          } else e {
+            t.check(e.message().contains("unknown"), "bulk_write rejects unknown operation")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // 4. client.bulk_write rejects non-object, malformed, and unknown operations
+        if _ = c.bulk_write("{\"models\": [\"not-an-object\"]}") {
+          t.check(false, "client bulk_write non-object model expected error")
+        } else e {
+          t.check(e.message().size > 0, "client bulk_write rejects non-object model")
+        }
+        if _ = c.bulk_write("{\"models\": [{\"insertOne\": 123}]}") {
+          t.check(false, "client bulk_write malformed model expected error")
+        } else e {
+          t.check(e.message().size > 0, "client bulk_write rejects malformed model")
+        }
+        if _ = c.bulk_write("{\"models\": [{\"bogusOp\": {\"namespace\": \"app.users\"}}]}") {
+          t.check(false, "client bulk_write unknown op expected error")
+        } else e {
+          t.check(e.message().contains("unknown"), "client bulk_write rejects unknown operation")
+        }
+
+        // 5. writeConcern validation across collection, start_transaction, and client.bulk_write
+        if _ = c.collection("app", "users", "{\"writeConcern\": {\"wtimeoutMS\": -1}}") {
+          t.check(false, "collection negative wtimeoutMS expected error")
+        } else e {
+          t.check(e.message().contains("wtimeoutMS"), "collection rejects writeConcern.wtimeoutMS=-1")
+        }
+        if _ = c.collection("app", "users", "{\"writeConcern\": {\"w\": true}}") {
+          t.check(false, "collection bool w expected error")
+        } else e {
+          t.check(e.message().contains("writeConcern.w"), "collection rejects invalid writeConcern.w type")
+        }
+        if _ = c.collection("app", "users", "{\"writeConcern\": {\"j\": \"yes\"}}") {
+          t.check(false, "collection string j expected error")
+        } else e {
+          t.check(e.message().contains("writeConcern.j"), "collection rejects invalid writeConcern.j type")
+        }
+
+        if s = c.start_session() {
+          defer s.close()
+          t.check(err_msg(s.start_transaction("{\"writeConcern\": {\"wtimeoutMS\": -1}}")).contains("wtimeoutMS"), "start_transaction rejects writeConcern.wtimeoutMS=-1")
+          t.check(err_msg(s.start_transaction("{\"writeConcern\": {\"w\": true}}")).contains("writeConcern.w"), "start_transaction rejects invalid writeConcern.w type")
+          t.check(is_ok(s.start_transaction("{\"writeConcern\": {\"w\": \"majority\", \"j\": true, \"wtimeoutMS\": 5000}}")), "start_transaction accepts j and wtimeoutMS")
+          _ = s.abort_transaction()
+        } else e {
+          t.check(false, e.message())
+        }
+
+        valid_models = "{\"models\": [{\"insertOne\": {\"namespace\": \"app.users\", \"document\": {\"x\": 1}}}]}"
+        if _ = c.bulk_write(valid_models, "{\"writeConcern\": {\"wtimeoutMS\": -1}}") {
+          t.check(false, "client bulk_write negative wtimeoutMS expected error")
+        } else e {
+          t.check(e.message().contains("wtimeoutMS"), "client bulk_write rejects writeConcern.wtimeoutMS=-1")
+        }
+        if _ = c.bulk_write(valid_models, "{\"writeConcern\": {\"w\": true}}") {
+          t.check(false, "client bulk_write bool w expected error")
+        } else e {
+          t.check(e.message().contains("writeConcern.w"), "client bulk_write rejects invalid writeConcern.w type")
+        }
+        if r = c.bulk_write(valid_models, "{\"writeConcern\": {\"w\": \"majority\", \"j\": true, \"wtimeoutMS\": 5000}}") {
+          t.check(r.size > 0, "client bulk_write accepts j and wtimeoutMS")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
     stop_ch.send(1)
     if wake = net.TcpConn.connect("127.0.0.1", port) {
       wake.close()
