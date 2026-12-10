@@ -409,25 +409,81 @@ static char *decode_json_str_with_nul(const char *p, const char *end, size_t *ou
     return buf;
 }
 
+static const char *skip_ws_json(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *skip_json_string_end(const char *p, const char *end) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        if (*p == '\\') {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return NULL;
+}
+
 /* If extJSON is a single-field {"$code": "..."} (optionally with "$scope": {}) containing
- * \u0000, build the exact BSON binary directly because libbson's bson_append_code uses strlen(). */
+ * \u0000 inside the $code value, build the exact BSON binary directly because libbson's
+ * bson_append_code uses strlen(). */
 static char *try_encode_code_with_nul(const char *json, int64_t len) {
-    if (!strstr(json, "\"$code\"") || !strstr(json, "\\u0000")) return NULL;
+    if (!json || len <= 0) return NULL;
     const char *end = json + len;
-    const char *kstart = strchr(json, '"');
-    if (!kstart) return NULL;
+    const char *p = skip_ws_json(json, end);
+    if (p >= end || *p != '{') return NULL;
+    p = skip_ws_json(p + 1, end);
+    if (p >= end || *p != '"') return NULL;
+    const char *kstart = p;
+    const char *kafter = skip_json_string_end(kstart, end);
+    if (!kafter) return NULL;
+    p = skip_ws_json(kafter, end);
+    if (p >= end || *p != ':') return NULL;
+    p = skip_ws_json(p + 1, end);
+    if (p >= end || *p != '{') return NULL;
+    p = skip_ws_json(p + 1, end);
+    if (p + 7 > end || memcmp(p, "\"$code\"", 7) != 0) return NULL;
+    p = skip_ws_json(p + 7, end);
+    if (p >= end || *p != ':') return NULL;
+    p = skip_ws_json(p + 1, end);
+    if (p >= end || *p != '"') return NULL;
+    const char *vstart = p;
+    const char *vafter = skip_json_string_end(vstart, end);
+    if (!vafter) return NULL;
+    p = skip_ws_json(vafter, end);
+    int has_scope = 0;
+    if (p < end && *p == ',') {
+        p = skip_ws_json(p + 1, end);
+        if (p + 8 > end || memcmp(p, "\"$scope\"", 8) != 0) return NULL;
+        p = skip_ws_json(p + 8, end);
+        if (p >= end || *p != ':') return NULL;
+        p = skip_ws_json(p + 1, end);
+        if (p >= end || *p != '{') return NULL;
+        p = skip_ws_json(p + 1, end);
+        if (p >= end || *p != '}') return NULL;
+        p = skip_ws_json(p + 1, end);
+        has_scope = 1;
+    }
+    if (p >= end || *p != '}') return NULL;
+    p = skip_ws_json(p + 1, end);
+    if (p >= end || *p != '}') return NULL;
+    p = skip_ws_json(p + 1, end);
+    if (p != end) return NULL;
+
     size_t klen = 0;
     char *key = decode_json_str_with_nul(kstart, end, &klen);
     if (!key) return NULL;
-    const char *cq = strstr(json, "\"$code\"");
-    const char *colon = cq ? strchr(cq + 7, ':') : NULL;
-    const char *vstart = colon ? strchr(colon + 1, '"') : NULL;
-    if (!vstart) { free(key); return NULL; }
     size_t clen = 0;
     char *code = decode_json_str_with_nul(vstart, end, &clen);
-    if (!code) { free(key); return NULL; }
-
-    int has_scope = (strstr(json, "\"$scope\"") != NULL);
+    if (!code || !memchr(code, '\0', clen)) {
+        free(key);
+        free(code);
+        return NULL;
+    }
     /* Build raw BSON document with dynamic allocation (no fixed stack buffer overflow) */
     size_t extra = has_scope ? (4u + 1u + 1u + 4u + 4u + 1u + 5u + 1u) : (4u + 1u + 1u + 4u + 1u + 1u);
     if (klen > (size_t)UINT32_MAX - extra || clen > (size_t)UINT32_MAX - extra - klen) {
