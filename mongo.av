@@ -111,7 +111,19 @@ pub fn bson_extjson_to_hex(extjson: String): String | MongoError {
   MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
 }
 
+fn has_nul(s: String): Bool {
+  for i in 0..s.size {
+    if s[i] == 0 {
+      return true
+    }
+  }
+  false
+}
+
 pub fn parse_uri(uri: String): String | MongoError {
+  if has_nul(uri) {
+    return MongoError { msg: "invalid uri: embedded NUL byte" }
+  }
   if out = MongoC.avant_mongo_parse_uri(uri) {
     return take_c_str(out)
   }
@@ -124,9 +136,7 @@ pub class Collection {
 
   fn initialize(self.handle, self.client) {
     raw = self.handle
-    cl = self.client
     gc.finalize(self, () {
-      _ = cl
       if h = raw {
         MongoC.avant_mongo_collection_destroy(h)
       }
@@ -257,6 +267,9 @@ pub class Collection {
 
   pub fn distinct(field: String, filter_json: String = "{}", opts_json: String = ""): String | MongoError {
     h = self.handle ?? return MongoError { msg: "collection closed" }
+    if has_nul(field) {
+      return MongoError { msg: "invalid field: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_distinct(h, field, filter_json, filter_json.size, opts_json, opts_json.size) {
       return take_c_str(out)
     }
@@ -297,6 +310,9 @@ pub class Collection {
 
   pub fn drop_index(name: String, opts_json: String = ""): Void | MongoError {
     h = self.handle ?? return MongoError { msg: "collection closed" }
+    if has_nul(name) {
+      return MongoError { msg: "invalid index name: embedded NUL byte" }
+    }
     if MongoC.avant_mongo_drop_index(h, name, opts_json, opts_json.size).to_i() == 0 {
       return
     }
@@ -334,9 +350,7 @@ pub class Session {
 
   fn initialize(self.handle, self.client) {
     raw = self.handle
-    cl = self.client
     gc.finalize(self, () {
-      _ = cl
       if h = raw {
         MongoC.avant_mongo_session_destroy(h)
       }
@@ -393,9 +407,7 @@ pub class ChangeStream {
 
   fn initialize(self.handle, self.client) {
     raw = self.handle
-    cl = self.client
     gc.finalize(self, () {
-      _ = cl
       if h = raw {
         MongoC.avant_mongo_cs_destroy(h)
       }
@@ -442,9 +454,7 @@ pub class GridFSBucket {
 
   fn initialize(self.handle, self.client) {
     raw = self.handle
-    cl = self.client
     gc.finalize(self, () {
-      _ = cl
       if h = raw {
         MongoC.avant_mongo_gridfs_destroy(h)
       }
@@ -457,6 +467,9 @@ pub class GridFSBucket {
 
   pub fn upload_hex(filename: String, data_hex: String, opts_json: String = ""): String | MongoError {
     h = self.handle ?? return MongoError { msg: "bucket closed" }
+    if has_nul(filename) {
+      return MongoError { msg: "invalid filename: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_gridfs_upload_hex(h, filename, data_hex, data_hex.size, opts_json, opts_json.size) {
       return take_c_str(out)
     }
@@ -509,6 +522,9 @@ pub class Client {
   }
 
   pub fn self.connect(uri: String): Client | MongoError {
+    if has_nul(uri) {
+      return MongoError { msg: "invalid uri: embedded NUL byte" }
+    }
     if c = MongoC.avant_mongo_connect(uri, 0.to_i32()) {
       return Client.new(c)
     }
@@ -516,6 +532,9 @@ pub class Client {
   }
 
   pub fn self.connect_with_apm(uri: String): Client | MongoError {
+    if has_nul(uri) {
+      return MongoError { msg: "invalid uri: embedded NUL byte" }
+    }
     if c = MongoC.avant_mongo_connect(uri, 1.to_i32()) {
       return Client.new(c)
     }
@@ -541,6 +560,9 @@ pub class Client {
 
   pub fn collection(db: String, name: String, opts_json: String = ""): Collection | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) || has_nul(name) {
+      return MongoError { msg: "invalid database or collection name: embedded NUL byte" }
+    }
     if col = MongoC.avant_mongo_get_collection(h, db, name, opts_json, opts_json.size) {
       return Collection.new(col, self)
     }
@@ -549,6 +571,9 @@ pub class Client {
 
   pub fn run_command(db: String, cmd_json: String): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) {
+      return MongoError { msg: "invalid database name: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_command(h, db, cmd_json, cmd_json.size) {
       return take_c_str(out)
     }
@@ -557,6 +582,9 @@ pub class Client {
 
   pub fn database_aggregate(db: String, pipeline_json: String, opts_json: String = ""): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) {
+      return MongoError { msg: "invalid database name: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_db_aggregate(h, db, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
       return take_c_str(out)
     }
@@ -586,6 +614,9 @@ pub class Client {
 
   pub fn database_watch(db: String, pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) {
+      return MongoError { msg: "invalid database name: embedded NUL byte" }
+    }
     if cs = MongoC.avant_mongo_db_watch(h, db, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
       return ChangeStream.new(cs, self)
     }
@@ -594,6 +625,9 @@ pub class Client {
 
   pub fn gridfs_bucket(db: String, opts_json: String = ""): GridFSBucket | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) {
+      return MongoError { msg: "invalid database name: embedded NUL byte" }
+    }
     if b = MongoC.avant_mongo_gridfs_new(h, db, opts_json, opts_json.size) {
       return GridFSBucket.new(b, self)
     }
@@ -610,6 +644,9 @@ pub class Client {
 
   pub fn set_server_api(version: String, strict: Bool = false, deprecation_errors: Bool = false): Void | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(version) {
+      return MongoError { msg: "invalid server API version: embedded NUL byte" }
+    }
     s = if strict { 1.to_i32() } else { 0.to_i32() }
     d = if deprecation_errors { 1.to_i32() } else { 0.to_i32() }
     if MongoC.avant_mongo_client_set_server_api(h, version, s, d).to_i() == 0 {
@@ -620,6 +657,9 @@ pub class Client {
 
   pub fn create_collection(db: String, name: String, opts_json: String = ""): Void | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) || has_nul(name) {
+      return MongoError { msg: "invalid database or collection name: embedded NUL byte" }
+    }
     if MongoC.avant_mongo_create_collection(h, db, name, opts_json, opts_json.size).to_i() == 0 {
       return
     }
@@ -628,6 +668,9 @@ pub class Client {
 
   pub fn list_collection_names(db: String, opts_json: String = ""): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) {
+      return MongoError { msg: "invalid database name: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_list_collection_names(h, db, opts_json, opts_json.size) {
       return take_c_str(out)
     }
@@ -636,6 +679,9 @@ pub class Client {
 
   pub fn list_collections(db: String, opts_json: String = ""): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(db) {
+      return MongoError { msg: "invalid database name: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_list_collections(h, db, opts_json, opts_json.size) {
       return take_c_str(out)
     }
@@ -644,6 +690,9 @@ pub class Client {
 
   pub fn client_encryption(kv_db: String, kv_coll: String, kms_providers_json: String): ClientEncryption | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
+    if has_nul(kv_db) || has_nul(kv_coll) {
+      return MongoError { msg: "invalid key vault namespace: embedded NUL byte" }
+    }
     if ce = MongoC.avant_mongo_ce_new(h, kv_db, kv_coll, kms_providers_json, kms_providers_json.size) {
       return ClientEncryption.new(ce, self)
     }
@@ -657,9 +706,7 @@ pub class ClientEncryption {
 
   fn initialize(self.handle, self.client) {
     raw = self.handle
-    cl = self.client
     gc.finalize(self, () {
-      _ = cl
       if h = raw {
         MongoC.avant_mongo_ce_destroy(h)
       }
@@ -680,6 +727,9 @@ pub class ClientEncryption {
 
   pub fn create_data_key(kms_provider: String, opts_json: String = ""): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client encryption closed" }
+    if has_nul(kms_provider) {
+      return MongoError { msg: "invalid KMS provider: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_ce_create_datakey(h, kms_provider, opts_json, opts_json.size) {
       return take_c_str(out)
     }
@@ -704,6 +754,9 @@ pub class ClientEncryption {
 
   pub fn get_key_by_alt_name(alt_name: String): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client encryption closed" }
+    if has_nul(alt_name) {
+      return MongoError { msg: "invalid alt_name: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_ce_get_key_by_alt_name(h, alt_name) {
       return take_c_str(out)
     }
@@ -712,6 +765,9 @@ pub class ClientEncryption {
 
   pub fn add_key_alt_name(keyid_doc_json: String, alt_name: String): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client encryption closed" }
+    if has_nul(alt_name) {
+      return MongoError { msg: "invalid alt_name: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_ce_add_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name) {
       return take_c_str(out)
     }
@@ -720,6 +776,9 @@ pub class ClientEncryption {
 
   pub fn remove_key_alt_name(keyid_doc_json: String, alt_name: String): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client encryption closed" }
+    if has_nul(alt_name) {
+      return MongoError { msg: "invalid alt_name: embedded NUL byte" }
+    }
     if out = MongoC.avant_mongo_ce_remove_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name) {
       return take_c_str(out)
     }
