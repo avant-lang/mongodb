@@ -937,6 +937,16 @@ fn main {
       } else e {
         t.check(e.message().size > 0, "invalid apm uri error msg")
       }
+      if _ = mongo.parse_uri("mongodb://127.0.0.1:27017/app${chr(0)}?tls=true") {
+        t.check(false, "parse_uri NUL expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "parse_uri NUL rejected")
+      }
+      if _ = mongo.connect("mongodb://127.0.0.1:27017/app${chr(0)}?tls=true") {
+        t.check(false, "connect NUL uri expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect NUL uri rejected")
+      }
       nil
     })
 
