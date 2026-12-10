@@ -476,7 +476,10 @@ static char *try_encode_code_with_nul(const char *json, int64_t len) {
 
     size_t klen = 0;
     char *key = decode_json_str_with_nul(kstart, end, &klen);
-    if (!key) return NULL;
+    if (!key || memchr(key, '\0', klen)) {
+        free(key);
+        return NULL;
+    }
     size_t clen = 0;
     char *code = decode_json_str_with_nul(vstart, end, &clen);
     if (!code || !memchr(code, '\0', clen)) {
