@@ -204,9 +204,35 @@ fn build_cursor_reply(ns: String, docs: Array(Bytes)): Bytes {
   build_cursor_reply_with_id(ns, 0, "firstBatch", docs)
 }
 
+fn count_op_msg_docs(body: Bytes): Int {
+  if body.size < 9 { return 1 }
+  doc0_len = body.read_i32_le(5)
+  pos = 5 + doc0_len
+  if pos + 5 <= body.size && body[pos] == 1 {
+    sec_len = body.read_i32_le(pos + 1)
+    sec_end = pos + 1 + sec_len
+    if sec_end > body.size { sec_end = body.size }
+    p = pos + 5
+    while p < sec_end && body[p] != 0 {
+      p += 1
+    }
+    p += 1
+    cnt = 0
+    while p + 4 <= sec_end {
+      dlen = body.read_i32_le(p)
+      if dlen < 5 || p + dlen > sec_end { break }
+      cnt += 1
+      p += dlen
+    }
+    if cnt > 0 { return cnt }
+  }
+  1
+}
+
 fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
   defer conn.close()
   big_chunk_idx = 0
+  bulk35_count = 0
   while true {
     if hdr = read_exact(conn, 16) {
       msg_len = hdr.read_i32_le(0)
@@ -228,8 +254,12 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "insert" {
+            n_ins = count_op_msg_docs(body)
+            if body.to_s().contains("insert_many_35") {
+              bulk35_count += n_ins
+            }
             f = Buf.new()
-            bson_f_i32(f, "n", 1)
+            bson_f_i32(f, "n", n_ins)
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "update" {
@@ -316,13 +346,19 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
             bson_f_str(d, "type", "collection")
             send_op_msg(conn, req_id, build_cursor_reply("app.$cmd.listCollections", [bson_doc(d)]))
           } else if cmd == "aggregate" {
-            tok = Buf.new()
-            bson_f_str(tok, "_data", "tok1")
-            d = Buf.new()
-            bson_f_doc(d, "_id", bson_doc(tok))
-            bson_f_i64(d, "n", 2)
-            bson_f_str(d, "group", "admins")
-            send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
+            if body.to_s().contains("insert_many_35") {
+              d = Buf.new()
+              bson_f_i64(d, "n", bulk35_count)
+              send_op_msg(conn, req_id, build_cursor_reply("app.insert_many_35", [bson_doc(d)]))
+            } else {
+              tok = Buf.new()
+              bson_f_str(tok, "_data", "tok1")
+              d = Buf.new()
+              bson_f_doc(d, "_id", bson_doc(tok))
+              bson_f_i64(d, "n", 2)
+              bson_f_str(d, "group", "admins")
+              send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
+            }
           } else if cmd == "bulkWrite" {
             cur = Buf.new()
             bson_f_i64(cur, "id", 0)
@@ -1710,6 +1746,52 @@ fn main {
         // Confirm none of the rejected bulk operations sent any delete/update/bulkWrite command to the server
         if ev = c.take_events() {
           t.check(!ev.contains("delete") && !ev.contains("update") && !ev.contains("bulkWrite"), "rejected bulk writes sent zero write commands")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("insert_many with 35 documents avoids bson_t realloc use-after-free", () {
+      if c = mongo.connect_with_apm(uri) {
+        defer c.close()
+        _ = c.ping()
+        _ = c.take_events()
+
+        if coll = c.collection("app", "insert_many_35") {
+          defer coll.close()
+          buf = Buf.new()
+          buf.push_str("{\"documents\": [")
+          for i in 0..35 {
+            if i > 0 { buf.push_str(",") }
+            buf.push_str("{\"idx\": ${i}, \"tag\": \"doc-${i}\"}")
+          }
+          buf.push_str("]}")
+          payload = buf.to_bytes().to_s()
+
+          if r = coll.insert_many(payload) {
+            t.check(r.contains("insertedCount") && r.contains("35"), "insert_many 35 docs insertedCount == 35")
+          } else e {
+            t.check(false, e.message())
+          }
+
+          if n = coll.count_documents("{}") {
+            t.check(n == 35, "insert_many 35 docs count_documents == 35")
+          } else e {
+            t.check(false, e.message())
+          }
+
+          if ev = c.take_events() {
+            t.check(ev.contains("\"tag\" : \"doc-0\"") && ev.contains("\"idx\" : { \"$numberInt\" : \"0\" }"), "insert_many 1st doc intact")
+            t.check(ev.contains("\"tag\" : \"doc-15\"") && ev.contains("\"tag\" : \"doc-16\""), "insert_many docs across 16 threshold intact")
+            t.check(ev.contains("\"tag\" : \"doc-31\"") && ev.contains("\"tag\" : \"doc-32\""), "insert_many docs across 32 threshold intact")
+            t.check(ev.contains("\"tag\" : \"doc-34\"") && ev.contains("\"idx\" : { \"$numberInt\" : \"34\" }"), "insert_many 35th doc intact")
+          } else e {
+            t.check(false, e.message())
+          }
         } else e {
           t.check(false, e.message())
         }

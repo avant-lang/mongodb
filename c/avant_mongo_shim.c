@@ -1166,44 +1166,25 @@ char *avant_mongo_insert_many(void *coll, const char *wrapped_json, int64_t wlen
         set_err("insert_many expects {\"documents\": [...]}");
         return NULL;
     }
-    size_t cap = 16, n = 0;
-    bson_t *vals = (bson_t *)malloc(cap * sizeof(bson_t));
-    if (!vals) {
-        release_session_slot(sess_slot);
-        bson_destroy(wrap);
-        if (opts) bson_destroy(opts);
-        set_err("out of memory");
-        return NULL;
-    }
+    size_t n = 0;
     while (bson_iter_next(&arr)) {
         if (!BSON_ITER_HOLDS_DOCUMENT(&arr)) {
-            free(vals);
             release_session_slot(sess_slot);
             bson_destroy(wrap);
             if (opts) bson_destroy(opts);
             set_err("insert_many documents must be objects");
             return NULL;
         }
-        const uint8_t *data = NULL;
-        uint32_t dlen = 0;
-        bson_iter_document(&arr, &dlen, &data);
-        if (n == cap) {
-            cap *= 2;
-            bson_t *nvals = (bson_t *)realloc(vals, cap * sizeof(bson_t));
-            if (!nvals) {
-                free(vals);
-                release_session_slot(sess_slot);
-                bson_destroy(wrap);
-                if (opts) bson_destroy(opts);
-                set_err("out of memory");
-                return NULL;
-            }
-            vals = nvals;
-        }
-        bson_init_static(&vals[n++], data, dlen);
+        n++;
     }
-    const bson_t **docs = (const bson_t **)malloc((n > 0 ? n : 1) * sizeof(bson_t *));
-    if (!docs) {
+    /* Allocate vals once with exact size n before calling bson_init_static:
+     * bson_init_static stores self-referential interior pointers inside each
+     * bson_t, so reallocating vals after initialization causes a use-after-free. */
+    size_t alloc_n = n > 0 ? n : 1;
+    bson_t *vals = (bson_t *)calloc(alloc_n, sizeof(bson_t));
+    const bson_t **docs = (const bson_t **)calloc(alloc_n, sizeof(bson_t *));
+    if (!vals || !docs) {
+        free(docs);
         free(vals);
         release_session_slot(sess_slot);
         bson_destroy(wrap);
@@ -1211,7 +1192,35 @@ char *avant_mongo_insert_many(void *coll, const char *wrapped_json, int64_t wlen
         set_err("out of memory");
         return NULL;
     }
-    for (size_t i = 0; i < n; i++) docs[i] = &vals[i];
+    if (n > 0) {
+        if (!bson_iter_recurse(&it, &arr)) {
+            free(docs);
+            free(vals);
+            release_session_slot(sess_slot);
+            bson_destroy(wrap);
+            if (opts) bson_destroy(opts);
+            set_err("insert_many expects {\"documents\": [...]}");
+            return NULL;
+        }
+        size_t i = 0;
+        while (bson_iter_next(&arr) && i < n) {
+            const uint8_t *data = NULL;
+            uint32_t dlen = 0;
+            bson_iter_document(&arr, &dlen, &data);
+            if (!bson_init_static(&vals[i], data, dlen)) {
+                free(docs);
+                free(vals);
+                release_session_slot(sess_slot);
+                bson_destroy(wrap);
+                if (opts) bson_destroy(opts);
+                set_err("insert_many invalid BSON document");
+                return NULL;
+            }
+            docs[i] = &vals[i];
+            i++;
+        }
+        n = i;
+    }
     bson_t reply;
     bson_error_t err;
     bool ok = mongoc_collection_insert_many(col->coll, docs, n, opts, &reply, &err);
