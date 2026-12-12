@@ -560,6 +560,12 @@ static char *try_encode_code_with_nul(const char *json, int64_t len, int *err_ou
         free(key);
         return NULL;
     }
+    if (!bson_utf8_validate(key, klen, false)) {
+        free(key);
+        set_err("invalid UTF-8 in JSON key");
+        if (err_out) *err_out = 1;
+        return NULL;
+    }
     size_t clen = 0;
     char *code = decode_json_str_with_nul(vstart, end, &clen);
     if (!code) {
@@ -571,6 +577,13 @@ static char *try_encode_code_with_nul(const char *json, int64_t len, int *err_ou
     if (!memchr(code, '\0', clen)) {
         free(key);
         free(code);
+        return NULL;
+    }
+    if (!bson_utf8_validate(code, clen, true)) {
+        free(key);
+        free(code);
+        set_err("invalid UTF-8 in $code string");
+        if (err_out) *err_out = 1;
         return NULL;
     }
     /* Build raw BSON document with dynamic allocation (no fixed stack buffer overflow) */

@@ -1915,6 +1915,65 @@ fn main {
       } else e {
         t.check(e.message().size > 0, "key lone surrogate rejected")
       }
+
+      // Invalid raw UTF-8 byte 0xFF in $code with embedded NUL must be rejected
+      u8_code_ff = Buf.new()
+      u8_code_ff.push_str("{\"a\": {\"$code\": \"")
+      u8_code_ff.push_byte(255)
+      u8_code_ff.push_str("\\u0000\"}}")
+      if _ = mongo.bson_extjson_to_hex(u8_code_ff.to_bytes().to_s()) {
+        t.check(false, "$code raw 0xFF expected error")
+      } else e {
+        t.check(e.message().contains("UTF-8"), "$code raw 0xFF rejected")
+      }
+
+      // Invalid raw UTF-8 byte 0xFF in key of $code-with-NUL doc must be rejected
+      u8_key_ff = Buf.new()
+      u8_key_ff.push_str("{\"a")
+      u8_key_ff.push_byte(255)
+      u8_key_ff.push_str("\": {\"$code\": \"x\\u0000y\"}}")
+      if _ = mongo.bson_extjson_to_hex(u8_key_ff.to_bytes().to_s()) {
+        t.check(false, "key raw 0xFF expected error")
+      } else e {
+        t.check(e.message().contains("UTF-8"), "key raw 0xFF rejected")
+      }
+
+      // Raw 3-byte CESU-8 surrogate (ED A0 80 = U+D800) in $code with embedded NUL must be rejected
+      u8_code_surr = Buf.new()
+      u8_code_surr.push_str("{\"a\": {\"$code\": \"")
+      u8_code_surr.push_byte(237)
+      u8_code_surr.push_byte(160)
+      u8_code_surr.push_byte(128)
+      u8_code_surr.push_str("\\u0000\"}}")
+      if _ = mongo.bson_extjson_to_hex(u8_code_surr.to_bytes().to_s()) {
+        t.check(false, "$code raw CESU-8 surrogate expected error")
+      } else e {
+        t.check(e.message().contains("UTF-8"), "$code raw CESU-8 surrogate rejected")
+      }
+
+      // Overlong UTF-8 encoding (C0 AF) in $code with embedded NUL must be rejected
+      u8_code_overlong = Buf.new()
+      u8_code_overlong.push_str("{\"a\": {\"$code\": \"")
+      u8_code_overlong.push_byte(192)
+      u8_code_overlong.push_byte(175)
+      u8_code_overlong.push_str("\\u0000\"}}")
+      if _ = mongo.bson_extjson_to_hex(u8_code_overlong.to_bytes().to_s()) {
+        t.check(false, "$code overlong UTF-8 expected error")
+      } else e {
+        t.check(e.message().contains("UTF-8"), "$code overlong UTF-8 rejected")
+      }
+
+      // Valid raw multi-byte UTF-8 (C3 A9 = 'é') in $code with embedded NUL still succeeds
+      u8_code_ok = Buf.new()
+      u8_code_ok.push_str("{\"c\": {\"$code\": \"")
+      u8_code_ok.push_byte(195)
+      u8_code_ok.push_byte(169)
+      u8_code_ok.push_str("\\u0000\"}}")
+      if hex_u8_ok = mongo.bson_extjson_to_hex(u8_code_ok.to_bytes().to_s()) {
+        t.check(hex_u8_ok == "100000000D630004000000C3A9000000", "$code valid raw UTF-8 with NUL succeeds")
+      } else e {
+        t.check(false, e.message())
+      }
       nil
     })
 
