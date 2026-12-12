@@ -378,44 +378,101 @@ static void set_redacted_uri_err(const char *msg) {
     set_err(msg);
 }
 
-/* Decode a JSON string literal at *pp (pointing at opening '"') into a heap buffer
- * preserving embedded NUL bytes (\u0000). Returns NULL on error. */
+/* Decode an RFC 8259 JSON string literal at p (pointing at opening '"') into a
+ * heap buffer preserving embedded NUL bytes (\u0000). Rejects unescaped control
+ * characters (< 0x20), non-RFC-8259 escape sequences, truncated escapes, and
+ * lone/mismatched UTF-16 surrogates. Decodes valid UTF-16 surrogate pairs into
+ * 4-byte UTF-8. Returns NULL on error. */
 static char *decode_json_str_with_nul(const char *p, const char *end, size_t *out_len) {
     if (p >= end || *p != '"') return NULL;
     p++;
-    size_t cap = (size_t)(end - p) + 1;
+    size_t avail = (size_t)(end - p);
+    if (avail == SIZE_MAX) return NULL;
+    size_t cap = avail + 1;
     char *buf = (char *)malloc(cap);
     if (!buf) return NULL;
     size_t len = 0;
     while (p < end && *p != '"') {
-        if (*p == '\\' && p + 1 < end) {
+        unsigned char uc = (unsigned char)*p;
+        if (uc < 0x20u) {
+            free(buf);
+            return NULL;
+        }
+        if (*p == '\\') {
             p++;
-            if (*p == 'u' && p + 4 < end) {
+            if (p >= end) { free(buf); return NULL; }
+            char esc = *p++;
+            if (esc == 'u') {
+                if ((size_t)(end - p) < 4) { free(buf); return NULL; }
                 unsigned int cp = 0;
-                for (int i = 1; i <= 4; i++) {
+                for (int i = 0; i < 4; i++) {
                     int h = hex_nibble(p[i]);
                     if (h < 0) { free(buf); return NULL; }
                     cp = (cp << 4) | (unsigned int)h;
                 }
-                p += 5;
-                if (cp < 0x80) {
+                p += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    /* High surrogate must be immediately followed by \uXXXX low surrogate */
+                    if ((size_t)(end - p) < 6 || p[0] != '\\' || p[1] != 'u') {
+                        free(buf);
+                        return NULL;
+                    }
+                    unsigned int lo = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int h = hex_nibble(p[2 + i]);
+                        if (h < 0) { free(buf); return NULL; }
+                        lo = (lo << 4) | (unsigned int)h;
+                    }
+                    if (lo < 0xDC00u || lo > 0xDFFFu) {
+                        free(buf);
+                        return NULL;
+                    }
+                    p += 6;
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    /* Lone low surrogate */
+                    free(buf);
+                    return NULL;
+                }
+                if (cp < 0x80u) {
+                    if (cap - 1 - len < 1) { free(buf); return NULL; }
                     buf[len++] = (char)cp;
-                } else if (cp < 0x800) {
-                    buf[len++] = (char)(0xC0 | (cp >> 6));
-                    buf[len++] = (char)(0x80 | (cp & 0x3F));
+                } else if (cp < 0x800u) {
+                    if (cap - 1 - len < 2) { free(buf); return NULL; }
+                    buf[len++] = (char)(0xC0u | (cp >> 6));
+                    buf[len++] = (char)(0x80u | (cp & 0x3Fu));
+                } else if (cp < 0x10000u) {
+                    if (cap - 1 - len < 3) { free(buf); return NULL; }
+                    buf[len++] = (char)(0xE0u | (cp >> 12));
+                    buf[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    buf[len++] = (char)(0x80u | (cp & 0x3Fu));
                 } else {
-                    buf[len++] = (char)(0xE0 | (cp >> 12));
-                    buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    buf[len++] = (char)(0x80 | (cp & 0x3F));
+                    if (cap - 1 - len < 4) { free(buf); return NULL; }
+                    buf[len++] = (char)(0xF0u | (cp >> 18));
+                    buf[len++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+                    buf[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    buf[len++] = (char)(0x80u | (cp & 0x3Fu));
                 }
             } else {
-                char c = *p++;
-                if (c == 'n') buf[len++] = '\n';
-                else if (c == 'r') buf[len++] = '\r';
-                else if (c == 't') buf[len++] = '\t';
-                else buf[len++] = c;
+                char out_c;
+                switch (esc) {
+                    case '"':  out_c = '"';  break;
+                    case '\\': out_c = '\\'; break;
+                    case '/':  out_c = '/';  break;
+                    case 'b':  out_c = '\b'; break;
+                    case 'f':  out_c = '\f'; break;
+                    case 'n':  out_c = '\n'; break;
+                    case 'r':  out_c = '\r'; break;
+                    case 't':  out_c = '\t'; break;
+                    default:
+                        free(buf);
+                        return NULL;
+                }
+                if (cap - 1 - len < 1) { free(buf); return NULL; }
+                buf[len++] = out_c;
             }
         } else {
+            if (cap - 1 - len < 1) { free(buf); return NULL; }
             buf[len++] = *p++;
         }
     }
@@ -435,6 +492,7 @@ static const char *skip_json_string_end(const char *p, const char *end) {
     p++;
     while (p < end) {
         if (*p == '\\') {
+            if (p + 1 >= end) return NULL;
             p += 2;
             continue;
         }
@@ -446,8 +504,9 @@ static const char *skip_json_string_end(const char *p, const char *end) {
 
 /* If extJSON is a single-field {"$code": "..."} (optionally with "$scope": {}) containing
  * \u0000 inside the $code value, build the exact BSON binary directly because libbson's
- * bson_append_code uses strlen(). */
-static char *try_encode_code_with_nul(const char *json, int64_t len) {
+ * bson_append_code uses strlen(). Sets *err_out = 1 on definitive JSON string syntax errors. */
+static char *try_encode_code_with_nul(const char *json, int64_t len, int *err_out) {
+    if (err_out) *err_out = 0;
     if (!json || len <= 0) return NULL;
     const char *end = json + len;
     const char *p = skip_ws_json(json, end);
@@ -492,13 +551,24 @@ static char *try_encode_code_with_nul(const char *json, int64_t len) {
 
     size_t klen = 0;
     char *key = decode_json_str_with_nul(kstart, end, &klen);
-    if (!key || memchr(key, '\0', klen)) {
+    if (!key) {
+        set_err("invalid JSON string escape in $code document key");
+        if (err_out) *err_out = 1;
+        return NULL;
+    }
+    if (memchr(key, '\0', klen)) {
         free(key);
         return NULL;
     }
     size_t clen = 0;
     char *code = decode_json_str_with_nul(vstart, end, &clen);
-    if (!code || !memchr(code, '\0', clen)) {
+    if (!code) {
+        free(key);
+        set_err("invalid JSON string escape in $code value");
+        if (err_out) *err_out = 1;
+        return NULL;
+    }
+    if (!memchr(code, '\0', clen)) {
         free(key);
         free(code);
         return NULL;
@@ -552,8 +622,10 @@ char *avant_bson_extjson_to_hex(const char *json, int64_t len) {
         set_err("invalid $date value: must be string or $numberLong object");
         return NULL;
     }
-    char *nul_code = try_encode_code_with_nul(json, len);
+    int nul_code_err = 0;
+    char *nul_code = try_encode_code_with_nul(json, len, &nul_code_err);
     if (nul_code) return nul_code;
+    if (nul_code_err) return NULL;
     bson_t *doc = parse_json_req(json, len);
     if (!doc) return NULL;
     char *hex = encode_hex_upper(bson_get_data(doc), doc->len);

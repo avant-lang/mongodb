@@ -1801,6 +1801,123 @@ fn main {
       nil
     })
 
+    t.test("bson_extjson_to_hex $code with NUL enforces RFC 8259 string escapes", () {
+      // \b (0x08) and \f (0x0C) must decode to control bytes, not literal 'b'/'f'
+      if hex_b = mongo.bson_extjson_to_hex("{\"c\": {\"$code\": \"\\b\\u0000\"}}") {
+        // Total doc = 4 (len) + 1 (0x0D) + 2 ("c\0") + 4 (slen=3) + 3 (08 00 00) + 1 (00) = 15 (0F)
+        t.check(hex_b == "0F0000000D63000300000008000000", "$code \\b\\u0000 encodes 0x08 byte")
+        if cj_b = mongo.bson_hex_to_canonical(hex_b) {
+          t.check(cj_b.contains("\\b\\u0000") || cj_b.contains("\\u0008\\u0000"), "$code \\b\\u0000 round-trips to canonical")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      if hex_f = mongo.bson_extjson_to_hex("{\"c\": {\"$code\": \"\\f\\u0000\"}}") {
+        t.check(hex_f == "0F0000000D6300030000000C000000", "$code \\f\\u0000 encodes 0x0C byte")
+        if cj_f = mongo.bson_hex_to_canonical(hex_f) {
+          t.check(cj_f.contains("\\f\\u0000") || cj_f.contains("\\u000c\\u0000"), "$code \\f\\u0000 round-trips to canonical")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // UTF-16 surrogate pair \uD83D\uDE00 must encode as 4-byte UTF-8 F0 9F 98 80 (U+1F600)
+      if hex_sp = mongo.bson_extjson_to_hex("{\"c\": {\"$code\": \"\\uD83D\\uDE00\\u0000\"}}") {
+        // Total doc = 4 + 1 + 2 + 4 + 6 (F0 9F 98 80 00 00) + 1 = 18 (12)
+        t.check(hex_sp == "120000000D630006000000F09F9880000000", "$code surrogate pair encodes 4-byte UTF-8")
+        if cj_sp = mongo.bson_hex_to_canonical(hex_sp) {
+          t.check(cj_sp.contains("\"$code\"") && cj_sp.contains("\\u0000"), "$code surrogate pair round-trips through canonical")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // All valid RFC 8259 escapes + BMP/non-BMP Unicode + NUL round-trip cleanly
+      if hex_all = mongo.bson_extjson_to_hex("{\"c\": {\"$code\": \"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\u20ac\\uD83D\\uDE00\\u0000\"}}") {
+        if cj_all = mongo.bson_hex_to_canonical(hex_all) {
+          t.check(cj_all.contains("\"$code\"") && cj_all.contains("\\u0000"), "$code all RFC 8259 escapes round-trip")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Invalid escape sequences must be rejected with MongoError
+      if _ = mongo.bson_extjson_to_hex("{\"a\": {\"$code\": \"\\q\\u0000\"}}") {
+        t.check(false, "$code \\q escape expected error")
+      } else e {
+        t.check(e.message().size > 0, "$code \\q escape rejected")
+      }
+
+      if _ = mongo.bson_extjson_to_hex("{\"a\": {\"$code\": \"\\x41\\u0000\"}}") {
+        t.check(false, "$code \\x escape expected error")
+      } else e {
+        t.check(e.message().size > 0, "$code \\x escape rejected")
+      }
+
+      // Lone high surrogate, lone low surrogate, and mismatched surrogate pair must be rejected
+      if _ = mongo.bson_extjson_to_hex("{\"a\": {\"$code\": \"\\uD800\\u0000\"}}") {
+        t.check(false, "$code lone high surrogate expected error")
+      } else e {
+        t.check(e.message().size > 0, "$code lone high surrogate rejected")
+      }
+
+      if _ = mongo.bson_extjson_to_hex("{\"a\": {\"$code\": \"\\uDC00\\u0000\"}}") {
+        t.check(false, "$code lone low surrogate expected error")
+      } else e {
+        t.check(e.message().size > 0, "$code lone low surrogate rejected")
+      }
+
+      if _ = mongo.bson_extjson_to_hex("{\"a\": {\"$code\": \"\\uD83D\\u0041\\u0000\"}}") {
+        t.check(false, "$code high surrogate + non-low expected error")
+      } else e {
+        t.check(e.message().size > 0, "$code high surrogate + non-low rejected")
+      }
+
+      // Unescaped control characters (< 0x20) must be rejected
+      cbuf1 = Buf.new()
+      cbuf1.push_str("{\"a\": {\"$code\": \"")
+      cbuf1.push_byte(1)
+      cbuf1.push_str("\\u0000\"}}")
+      if _ = mongo.bson_extjson_to_hex(cbuf1.to_bytes().to_s()) {
+        t.check(false, "$code unescaped 0x01 expected error")
+      } else e {
+        t.check(e.message().size > 0, "$code unescaped 0x01 rejected")
+      }
+
+      cbuf2 = Buf.new()
+      cbuf2.push_str("{\"a\": {\"$code\": \"")
+      cbuf2.push_byte(31)
+      cbuf2.push_str("\\u0000\"}}")
+      if _ = mongo.bson_extjson_to_hex(cbuf2.to_bytes().to_s()) {
+        t.check(false, "$code unescaped 0x1F expected error")
+      } else e {
+        t.check(e.message().size > 0, "$code unescaped 0x1F rejected")
+      }
+
+      // Invalid escape and lone surrogate in key of $code-with-NUL doc must be rejected
+      if _ = mongo.bson_extjson_to_hex("{\"a\\q\": {\"$code\": \"x\\u0000y\"}}") {
+        t.check(false, "key \\q escape expected error")
+      } else e {
+        t.check(e.message().size > 0, "key \\q escape rejected")
+      }
+
+      if _ = mongo.bson_extjson_to_hex("{\"a\\uD800\": {\"$code\": \"x\\u0000y\"}}") {
+        t.check(false, "key lone surrogate expected error")
+      } else e {
+        t.check(e.message().size > 0, "key lone surrogate rejected")
+      }
+      nil
+    })
+
     stop_ch.send(1)
     if wake = net.TcpConn.connect("127.0.0.1", port) {
       wake.close()
