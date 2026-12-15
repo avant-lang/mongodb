@@ -1977,6 +1977,31 @@ fn main {
       nil
     })
 
+    t.test("derived handles reject operations after parent client is closed", () {
+      if mc = mongo.connect(uri) {
+        if col = mc.collection("testdb", "items") {
+          mc.close()
+          t.check(col.is_closed(), "collection reports closed after client.close")
+          if _ = col.find("{}") {
+            t.check(false, "collection.find must fail after client.close")
+          } else e {
+            t.check(e.message().contains("closed"), "collection.find fails closed after client.close")
+          }
+          if _ = col.insert_one("{\"a\":1}") {
+            t.check(false, "collection.insert_one must fail after client.close")
+          } else e {
+            t.check(e.message().contains("closed"), "collection.insert_one fails closed after client.close")
+          }
+        } else e {
+          mc.close()
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
     stop_ch.send(1)
     if wake = net.TcpConn.connect("127.0.0.1", port) {
       wake.close()
