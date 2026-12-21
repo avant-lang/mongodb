@@ -225,16 +225,16 @@ Compiling `tools/spec_cli.av` with `AVANT_COVERAGE=1` and merging `AVANT_COVERAG
 
 ## Benchmarks
 
-Measured against local Docker `mongo:8` single-node replica set (`rs0`), comparing `avant-mongo` (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds:
+Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.85.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds:
 
 | Workload | C (`libmongoc2 -O3`) | Avant (`--release`) | Avant / C |
 | --- | ---: | ---: | ---: |
-| `insert_one` (ops/s) | 273 | 231 | **0.85×** |
-| `find_one` (ops/s) | 5,700 | 5,347 | **0.94×** |
-| `update_one` (ops/s) | 233 | 223 | **0.96×** |
-| `bulk_write` batch-50 (docs/s) | 7,062 | 7,027 | **1.00×** |
-| 8-thread `Pool` `insert+find` (ops/s) | 1,239 | 1,050 | **0.85×** |
-| Peak RSS (`VmHWM`) | 11.9 MiB | 15.9 MiB | 1.3× |
+| `insert_one` (ops/s) | 278 | 257 | **0.92×** |
+| `find_one` (ops/s) | 3,932 | 3,616 | **0.92×** |
+| `update_one` (ops/s) | 196 | 241 | **1.23×** |
+| `bulk_write` batch-50 (docs/s) | 6,206 | 6,373 | **1.03×** |
+| 8-thread `Pool` `insert+find` (ops/s) | 1,295 | 1,243 | **0.96×** |
+| Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 1.3× |
 
 Reproduce locally against any running MongoDB replica set:
 
