@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MONGO_IMAGE: public.ecr.aws/docker/library/mongo:8.0
+      MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev libsasl2-dev zlib1g-dev libzstd-dev python3
+
+      - name: Cache mongo-c-driver 2.2.2
+        id: cache-mongoc
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/mongoc2
+          key: mongoc2-2.2.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build mongo-c-driver 2.2.2 (if not cached)
+        if: steps.cache-mongoc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz \
+            | tar -xz -C /tmp
+          cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongo-c-driver-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DENABLE_TESTS=OFF \
+            -DENABLE_EXAMPLES=OFF \
+            -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF
+          cmake --build /tmp/mongo-c-driver-build -j"$(nproc)"
+          sudo cmake --install /tmp/mongo-c-driver-build
+          rm -rf /tmp/mongo-c-driver-2.2.2 /tmp/mongo-c-driver-build
+
+      - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
+        run: |
+          echo "PKG_CONFIG_PATH=/usr/local/mongoc2/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/usr/local/mongoc2/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Install Avant
+        run: |
+          mkdir -p "$HOME/.avant"
+          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.avant" --strip-components=1
+          echo "$HOME/.avant/bin" >> "$GITHUB_PATH"
+
+      - name: Format check
+        run: avant format --check mongo.av tests/ tools/ bench/
+
+      - name: Unit tests with coverage
+        run: avant test --coverage
+
+      - name: Start MongoDB 8.0 replica set (rs0)
+        run: |
+          set -euo pipefail
+          # GLIBC_TUNABLES=glibc.pthread.rseq=1 prevents SERVER-121912 aborts on kernel 6.19+.
+          docker run -d --name avant-mongo-ci \
+            -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+            -p 127.0.0.1:27017:27017 \
+            "$MONGO_IMAGE" \
+            --replSet rs0 --bind_ip_all \
+            --setParameter enableTestCommands=1 \
+            --setParameter acceptApiVersion2=1 \
+            --setParameter transactionLifetimeLimitSeconds=20 \
+            --setParameter minWaitForStreamingHelloMillis=0
+          for _ in $(seq 1 40); do
+            if docker exec avant-mongo-ci mongosh --quiet --eval 'db.runCommand({ping:1}).ok' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec avant-mongo-ci mongosh --quiet --eval 'rs.initiate({_id:"rs0", members:[{_id:0, host:"127.0.0.1:27017"}]})'
+          for _ in $(seq 1 40); do
+            if docker exec avant-mongo-ci mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Live MongoDB 8.0 integration tests
+        run: avant run tests/live_mongo.av
+
+      - name: Cache official MongoDB specifications
+        uses: actions/cache@v4
+        with:
+          path: spec/specifications
+          key: mongodb-specifications-135c9d8
+
+      - name: Checkout official MongoDB specifications
+        run: |
+          if [ ! -d spec/specifications/.git ]; then
+            mkdir -p spec
+            git clone --depth 1 https://github.com/mongodb/specifications.git spec/specifications
+          fi
+
+      - name: Official MongoDB Specifications Test Suite (with combined coverage)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/spec-cov
+          AVANT_COVERAGE=1 avant compile tools/spec_cli.av /tmp/spec-cov/spec_cli
+          export AVANT_COVERAGE_LCOV=/tmp/spec-cov/spec.lcov
+          python3 tools/run_spec_tests.py --cli /tmp/spec-cov/spec_cli --suite bson
+          python3 tools/run_spec_tests.py --cli /tmp/spec-cov/spec_cli --suite vector
+          for suite in retryable-reads retryable-writes change-streams versioned-api csfle-explicit sessions causal-consistency collection-management read-write-concern; do
+            echo "=== Official Spec Suite: $suite ==="
+            python3 -u tools/run_unified_spec.py --cli /tmp/spec-cov/spec_cli --uri "$MONGODB_URI" --suite "$suite"
+            docker exec avant-mongo-ci mongosh --quiet --eval 'db.adminCommand({configureFailPoint:"failCommand", mode:"off"})' >/dev/null 2>&1 || true
+          done
+          python3 - <<'PY'
+          def parse(p):
+              d, hit = {}, False
+              with open(p) as f:
+                  for line in f:
+                      s = line.strip()
+                      if s.startswith("SF:"):
+                          hit = s.endswith("/mongo.av") or s == "SF:mongo.av"
+                      elif s == "end_of_record":
+                          hit = False
+                      elif hit and s.startswith("DA:"):
+                          ln, cnt = map(int, s[3:].split(","))
+                          d[ln] = d.get(ln, 0) + cnt
+              return d
+          spec, unit = parse("/tmp/spec-cov/spec.lcov"), parse("coverage/lcov.info")
+          all_lns = sorted(set(spec) | set(unit))
+          s_hit = sum(1 for k in all_lns if spec.get(k, 0) > 0)
+          u_hit = sum(1 for k in all_lns if unit.get(k, 0) > 0)
+          c_hit = sum(1 for k in all_lns if spec.get(k, 0) > 0 or unit.get(k, 0) > 0)
+          print(f"mongo.av Spec LCOV: {s_hit}/{len(all_lns)} ({100.0*s_hit/len(all_lns):.2f}%)")
+          print(f"mongo.av Unit LCOV: {u_hit}/{len(all_lns)} ({100.0*u_hit/len(all_lns):.2f}%)")
+          print(f"mongo.av Combined:  {c_hit}/{len(all_lns)} ({100.0*c_hit/len(all_lns):.2f}%)")
+          PY
+
+      - name: Stop MongoDB container
+        if: always()
+        run: docker rm -f avant-mongo-ci || true

@@ -1,0 +1,134 @@
+// Benchmark for avant-mongo (Client + Pool) against a live MongoDB server.
+import std.fs
+import std.process
+import mongo
+
+fn read_vmhwm_kib: Int {
+  txt = fs.read("/proc/self/status") ?? ""
+  for line in txt.split("\n") {
+    if line.starts_with("VmHWM:") {
+      rest = line.slice(6, line.size).strip()
+      for p in rest.split(" ") {
+        t = p.strip()
+        if v = t.to_i() {
+          return v
+        }
+      }
+    }
+  }
+  0
+}
+
+fn main {
+  uri = process.env("MONGODB_URI") ?? "mongodb://127.0.0.1:27017/?replicaSet=rs0"
+  n_crud = (process.env("BENCH_CRUD") ?? "2000").to_i() ?? 2000
+  n_bulk = (process.env("BENCH_BULK") ?? "200").to_i() ?? 200
+  n_pool = (process.env("BENCH_POOL") ?? "500").to_i() ?? 500
+
+  c = mongo.connect(uri) else e {
+    print("connect failed: ${e.message()}\n")
+    return
+  }
+  defer c.close()
+
+  coll = c.collection("avant_bench", "items") else e {
+    print("coll failed: ${e.message()}\n")
+    return
+  }
+  defer coll.close()
+  _ = coll.drop()
+
+  // Warmup
+  for i in 0..50 {
+    _ = coll.insert_one("{\"_id\":${i},\"name\":\"warm\",\"v\":1}")
+    _ = coll.find_one("{\"_id\":${i}}")
+  }
+  _ = coll.drop()
+
+  // 1. Single-client insert_one
+  t0 = now_ms()
+  for i in 0..n_crud {
+    _ = coll.insert_one("{\"_id\":${i},\"name\":\"user\",\"v\":${i}}")
+  }
+  dt_ins = (now_ms() - t0).to_f() / 1000.0
+  ops_ins = (n_crud.to_f() / dt_ins).to_i()
+
+  // 2. Single-client find_one
+  t1 = now_ms()
+  for i in 0..n_crud {
+    _ = coll.find_one("{\"_id\":${i}}")
+  }
+  dt_find = (now_ms() - t1).to_f() / 1000.0
+  ops_find = (n_crud.to_f() / dt_find).to_i()
+
+  // 3. Single-client update_one
+  t2 = now_ms()
+  for i in 0..n_crud {
+    _ = coll.update_one("{\"_id\":${i}}", "{\"$set\":{\"v\":99}}")
+  }
+  dt_upd = (now_ms() - t2).to_f() / 1000.0
+  ops_upd = (n_crud.to_f() / dt_upd).to_i()
+
+  // 4. Single-client bulk_write (50 inserts per batch)
+  _ = coll.drop()
+  sb = Buf.new(2048)
+  sb.push_str("{\"requests\":[")
+  for j in 0..50 {
+    if j > 0 {
+      sb.push_str(",")
+    }
+    sb.push_str("{\"insertOne\":{\"document\":{\"k\":${j},\"v\":\"payload\"}}}")
+  }
+  sb.push_str("]}")
+  batch_json = sb.to_s()
+  t3 = now_ms()
+  for _i in 0..n_bulk {
+    _ = _i
+    _ = coll.bulk_write(batch_json)
+  }
+  dt_bulk = (now_ms() - t3).to_f() / 1000.0
+  ops_bulk = ((n_bulk * 50).to_f() / dt_bulk).to_i()
+  _ = coll.drop()
+
+  // 5. 8-thread Pool concurrent insert_one + find_one
+  p = mongo.connect_pool(uri) else e {
+    print("pool failed: ${e.message()}\n")
+    return
+  }
+  defer p.close()
+  t4 = now_ms()
+  tasks: Array(JoinHandle(Int)) = []
+  for tid in 0..8 {
+    id = tid
+    tasks.push(spawn {
+      done = 0
+      if pc = p.pop() {
+        defer pc.close()
+        if pcoll = pc.collection("avant_bench", "pool_items") {
+          defer pcoll.close()
+          base = id * 100000
+          for i in 0..n_pool {
+            doc_id = base + i
+            _ = pcoll.insert_one("{\"_id\":${doc_id},\"w\":${id}}")
+            _ = pcoll.find_one("{\"_id\":${doc_id}}")
+            done += 2
+          }
+        }
+      }
+      done
+    })
+  }
+  total_pool = 0
+  for task in tasks {
+    total_pool += task.join() ?? 0
+  }
+  dt_pool = (now_ms() - t4).to_f() / 1000.0
+  ops_pool = (total_pool.to_f() / dt_pool).to_i()
+  if pcoll = c.collection("avant_bench", "pool_items") {
+    defer pcoll.close()
+    _ = pcoll.drop()
+  }
+
+  rss = read_vmhwm_kib()
+  print("AVANT insert=${ops_ins} find=${ops_find} update=${ops_upd} bulk50=${ops_bulk} pool8_rw=${ops_pool} rss_kib=${rss}\n")
+}

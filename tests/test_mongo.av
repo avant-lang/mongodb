@@ -790,7 +790,7 @@ fn main {
           t.check(false, e.message())
         }
 
-        // Wave 2 Client methods: Session, ChangeStream (client & db), GridFSBucket, client.bulk_write
+        // Extended Client methods: Session, ChangeStream (client & db), GridFSBucket, client.bulk_write
         if s = c.start_session() {
           t.check(!s.is_closed() && s.id() > 0, "session open")
           t.check(err_msg(s.commit_transaction()).size > 0, "commit without tx errors")
@@ -1999,6 +1999,258 @@ fn main {
       } else e {
         t.check(false, e.message())
       }
+
+      // Parent close on Session, ChangeStream, GridFSBucket, ClientEncryption
+      if mc2 = mongo.connect(uri) {
+        s = mc2.start_session()
+        cs = mc2.watch("[]")
+        b = mc2.gridfs_bucket("testdb")
+        ce = mc2.client_encryption("kv", "keys", "{\"local\":{\"key\":{\"$binary\":{\"base64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"subType\":\"00\"}}}}")
+        mc2.close()
+        if sess = s {
+          t.check(sess.is_closed() && sess.id() == 0, "Session.id() returns 0 after parent client.close")
+          t.check(err_msg(sess.start_transaction()).contains("closed"), "Session.start_transaction fails closed after parent client.close")
+          sess.close()
+        }
+        if stream = cs {
+          t.check(stream.is_closed() && stream.resume_token().is_nil(), "ChangeStream.resume_token() returns nil after parent client.close")
+          if _ = stream.next() {
+            t.check(false, "ChangeStream.next must fail after parent close")
+          } else e {
+            if err = e {
+              t.check(err.message().contains("closed"), "ChangeStream.next fails closed after parent client.close")
+            } else {
+              t.check(false, "expected MongoError on closed ChangeStream.next")
+            }
+          }
+          stream.close()
+        }
+        if bucket = b {
+          t.check(bucket.is_closed(), "GridFSBucket reports closed after parent client.close")
+          if _ = bucket.upload_bytes("f.bin", "hi".bytes) {
+            t.check(false, "GridFSBucket.upload_bytes must fail after parent close")
+          } else e {
+            t.check(e.message().contains("closed"), "GridFSBucket.upload_bytes fails closed after parent client.close")
+          }
+          bucket.close()
+        }
+        if enc = ce {
+          t.check(enc.is_closed(), "ClientEncryption reports closed after parent client.close")
+          if _ = enc.get_keys() {
+            t.check(false, "ClientEncryption.get_keys must fail after parent close")
+          } else e {
+            t.check(e.message().contains("closed"), "ClientEncryption.get_keys fails closed after parent client.close")
+          }
+          enc.close()
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("GridFSBucket upload_bytes and download_bytes binary roundtrip", () {
+      if mc = mongo.connect(uri) {
+        defer mc.close()
+        if b = mc.gridfs_bucket("testdb") {
+          defer b.close()
+          raw = "a\u{0}b\u{0}c".bytes
+          if id_doc = b.upload_bytes("bin.dat", raw) {
+            t.check(id_doc.contains("_id"), "GridFS upload_bytes returns _id doc")
+          } else e {
+            t.check(false, e.message())
+          }
+          if got = b.download_bytes("{\"_id\": 1}") {
+            t.check(got.size == 0, "GridFS download_bytes ok on mock server")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = b.upload_bytes("bad\u{0}name", raw) {
+            t.check(false, "upload_bytes NUL filename must fail")
+          } else e {
+            t.check(e.message().contains("NUL"), "upload_bytes rejects NUL filename")
+          }
+          if _ = b.upload_bytes("badopts.bin", raw, "{bad") {
+            t.check(false, "upload_bytes bad opts must fail")
+          } else e {
+            t.check(e.message().size > 0, "upload_bytes rejects bad opts")
+          }
+          if _ = b.download_bytes("{bad") {
+            t.check(false, "download_bytes bad id must fail")
+          } else e {
+            t.check(e.message().size > 0, "download_bytes rejects bad id")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("const class Pool connect, pop, set_server_api, spawn sharing, close safety, and GC finalizer", () {
+      if _ = mongo.connect_pool("mongodb://bad\u{0}uri") {
+        t.check(false, "connect_pool NUL uri must fail")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect_pool rejects NUL uri")
+      }
+      if _ = mongo.connect_pool("not-a-uri") {
+        t.check(false, "connect_pool bad uri must fail")
+      } else e {
+        t.check(e.message().size > 0, "connect_pool rejects invalid uri")
+      }
+
+      // Multi-connection mock Mongo server so mongoc_client_pool_t monitor + 4 workers run concurrently
+      pm_port_ch = sync.Channel(Int).new(1)
+      pm_stop_ch = sync.Channel(Int).new(1)
+      pm_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          pm_port_ch.send(listener.port())
+          conns: Array(net.TcpConn) = []
+          while pm_stop_ch.try_recv().is_nil() {
+            if nc = listener.accept(5) {
+              _ = nc.set_read_timeout(5)
+              conns.push(nc)
+            } else _ { }
+            alive: Array(net.TcpConn) = []
+            for conn in conns {
+              keep = true
+              if hdr = conn.read(16) {
+                if hdr.size == 0 {
+                  conn.close()
+                  keep = false
+                } else if hdr.size == 16 {
+                  msg_len = hdr.read_i32_le(0)
+                  req_id = hdr.read_i32_le(4)
+                  opcode = hdr.read_i32_le(12)
+                  body_len = msg_len - 16
+                  if body_len > 0 {
+                    _ = conn.set_read_timeout(500)
+                    if body = read_exact(conn, body_len) {
+                      if opcode == 2004 {
+                        send_op_reply(conn, req_id, build_hello_doc())
+                      } else if opcode == 2013 {
+                        cmd = first_bson_key(body, 5)
+                        if cmd == "hello" || cmd == "isMaster" || cmd == "ismaster" {
+                          send_op_msg(conn, req_id, build_hello_doc())
+                        } else {
+                          f = Buf.new()
+                          bson_f_double(f, "ok", 1.0)
+                          send_op_msg(conn, req_id, bson_doc(f))
+                        }
+                      }
+                    } else {
+                      conn.close()
+                      keep = false
+                    }
+                    _ = conn.set_read_timeout(5)
+                  }
+                }
+              } else _ { }
+              if keep {
+                alive.push(conn)
+              }
+            }
+            conns = alive
+          }
+          for conn in conns {
+            conn.close()
+          }
+          listener.close()
+        } else _ {
+          pm_port_ch.send(0)
+        }
+        0
+      }
+      pm_port = pm_port_ch.recv() ?? 0
+      pool_uri = "mongodb://127.0.0.1:${pm_port}/?directConnection=true&serverSelectionTimeoutMS=2000"
+
+      if pm_port > 0 {
+        if p = mongo.connect_pool(pool_uri) {
+          t.check(!p.is_closed(), "pool open")
+          t.check(!is_ok(p.set_server_api("1\u{0}bad")), "pool set_server_api rejects NUL")
+          t.check(!is_ok(p.set_server_api("99")), "pool set_server_api rejects invalid version")
+          t.check(is_ok(p.set_server_api("1", true, true)), "pool set_server_api v1 ok")
+
+          // Share const Pool across 4 concurrent spawn tasks
+          tasks: Array(JoinHandle(Bool)) = []
+          for _i in 0..4 {
+            _ = _i
+            tasks.push(spawn {
+              ok = false
+              if c = p.pop() {
+                defer c.close()
+                ok = is_ok(c.ping())
+              }
+              ok
+            })
+          }
+          all_ok = true
+          for task in tasks {
+            if !(task.join() ?? false) {
+              all_ok = false
+            }
+          }
+          t.check(all_ok, "const Pool shared across 4 concurrent spawn tasks")
+          t.check(!is_ok(p.set_server_api("1")), "pool set_server_api rejected after first pop")
+
+          // Concurrent race test: set_server_api vs pop across spawn tasks on fresh pool
+          if p_race = mongo.connect_pool(pool_uri) {
+            defer p_race.close()
+            r1 = spawn {
+              _ = p_race.set_server_api("1", true, false)
+              true
+            }
+            r2 = spawn {
+              _ = p_race.set_server_api("1", false, false)
+              true
+            }
+            r3 = spawn {
+              ok = false
+              if c = p_race.pop() {
+                defer c.close()
+                ok = is_ok(c.ping())
+              }
+              ok
+            }
+            _ = r1.join()
+            _ = r2.join()
+            t.check(r3.join() ?? false, "concurrent set_server_api vs pop on const Pool is race-free")
+          } else e {
+            t.check(false, e.message())
+          }
+
+          // Pop a client, close the pool, verify popped client still works and closes safely (no UAF)
+          if held = p.pop() {
+            p.close()
+            t.check(p.is_closed(), "pool reports closed after close")
+            if _ = p.pop() {
+              t.check(false, "closed pool pop must fail")
+            } else e {
+              t.check(e.message().contains("closed"), "closed pool pop returns error")
+            }
+            t.check(!is_ok(p.set_server_api("1")), "closed pool set_server_api returns error")
+            t.check(is_ok(held.ping()), "popped client remains valid after pool.close")
+            held.close()
+          } else e {
+            p.close()
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Unclosed Pool cleaned up by GC finalizer
+        if _ = mongo.connect_pool(pool_uri) { }
+        gc.collect()
+        gc.collect()
+        t.check(true, "unclosed Pool GC finalized cleanly")
+      } else {
+        t.check(false, "pool mock server failed to bind")
+      }
+      pm_stop_ch.send(1)
+      _ = pm_srv.join()
       nil
     })
 

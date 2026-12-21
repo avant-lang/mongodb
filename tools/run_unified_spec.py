@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Official MongoDB Unified Test Format runner for avant-mongo (Wave 1 + Wave 2).
+"""Official MongoDB Unified Test Format runner for avant-mongo.
 
 Supports running official mongodb/specifications unified test suites against a
 live MongoDB 8.0 replica set:
@@ -738,6 +738,8 @@ def run_suite(cli, suite_name, base_uri, limit_files=None):
                     models = args.pop("models")
                     opts = json.dumps(args) if args else ""
                     res = cli.call(op="client_bulk_write", client=obj_id, requests=json.dumps({"models": models}), opts=opts)
+                else:
+                    res = {"ok": False, "result": "", "error": f"unhandled op {name}", "reply": ""}
 
                 if expect_err is not None:
                     if res["ok"]:

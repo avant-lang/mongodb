@@ -1,8 +1,12 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <netdb.h>
 #include <strings.h>
 #include <bson/bson.h>
 #include <mongoc/mongoc.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -814,8 +818,12 @@ char *avant_mongo_parse_uri(const char *uri_str) {
 
 /* ==================== APM Command Event Capture ==================== */
 
+typedef struct AvantMongoPool AvantMongoPool;
+static void pool_push_and_release(AvantMongoPool *ap, mongoc_client_t *c);
+
 struct AvantMongoClient {
     mongoc_client_t *client;
+    AvantMongoPool *owner_pool;
     pthread_mutex_t mu;
     int refcount;
     char *events_buf;
@@ -859,7 +867,11 @@ static void client_release(AvantMongoClient *ac) {
     int destroy = (ac->refcount == 0);
     pthread_mutex_unlock(&ac->mu);
     if (destroy) {
-        mongoc_client_destroy(ac->client);
+        if (ac->owner_pool) {
+            pool_push_and_release(ac->owner_pool, ac->client);
+        } else {
+            mongoc_client_destroy(ac->client);
+        }
         free(ac->events_buf);
         pthread_mutex_destroy(&ac->mu);
         free(ac);
@@ -957,6 +969,247 @@ char *avant_mongo_take_events(void *handle) {
 void avant_mongo_client_destroy(void *handle) {
     if (!handle) return;
     client_release((AvantMongoClient *)handle);
+}
+
+/* ==================== Thread-Safe Client Pool ==================== */
+
+struct AvantMongoPool {
+    mongoc_client_pool_t *pool;
+    pthread_mutex_t cfg_mu;
+    _Atomic int popped;
+    _Atomic int refcount;
+    _Atomic int closed;
+};
+
+typedef struct {
+    int64_t id;
+    AvantMongoPool *pool;
+} PoolSlot;
+
+static pthread_rwlock_t g_pools_rw = PTHREAD_RWLOCK_INITIALIZER;
+static PoolSlot *g_pools = NULL;
+static size_t g_pools_cap = 0;
+static int64_t g_next_pool_id = 1;
+
+static void pool_release(AvantMongoPool *ap) {
+    if (!ap) return;
+    if (atomic_fetch_sub_explicit(&ap->refcount, 1, memory_order_acq_rel) == 1) {
+        mongoc_client_pool_t *p = ap->pool;
+        ap->pool = NULL;
+        if (p) mongoc_client_pool_destroy(p);
+        pthread_mutex_destroy(&ap->cfg_mu);
+        free(ap);
+    }
+}
+
+static void pool_push_and_release(AvantMongoPool *ap, mongoc_client_t *c) {
+    if (!ap) return;
+    if (c && ap->pool) {
+        mongoc_client_pool_push(ap->pool, c);
+    }
+    pool_release(ap);
+}
+
+static int64_t pool_table_insert(AvantMongoPool *ap) {
+    pthread_rwlock_wrlock(&g_pools_rw);
+    size_t slot = g_pools_cap;
+    for (size_t i = 0; i < g_pools_cap; i++) {
+        if (g_pools[i].id == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == g_pools_cap) {
+        size_t new_cap = g_pools_cap ? g_pools_cap * 2 : 16;
+        PoolSlot *grown = (PoolSlot *)realloc(g_pools, new_cap * sizeof(PoolSlot));
+        if (!grown) {
+            pthread_rwlock_unlock(&g_pools_rw);
+            return 0;
+        }
+        memset(grown + g_pools_cap, 0, (new_cap - g_pools_cap) * sizeof(PoolSlot));
+        g_pools = grown;
+        slot = g_pools_cap;
+        g_pools_cap = new_cap;
+    }
+    int64_t id = 0;
+    for (;;) {
+        id = g_next_pool_id;
+        g_next_pool_id = (g_next_pool_id == INT64_MAX) ? 1 : (g_next_pool_id + 1);
+        int in_use = 0;
+        for (size_t i = 0; i < g_pools_cap; i++) {
+            if (g_pools[i].id == id) {
+                in_use = 1;
+                break;
+            }
+        }
+        if (!in_use) break;
+    }
+    g_pools[slot].id = id;
+    g_pools[slot].pool = ap;
+    pthread_rwlock_unlock(&g_pools_rw);
+    return id;
+}
+
+static AvantMongoPool *pool_acquire_by_id(int64_t id) {
+    if (id <= 0) return NULL;
+    pthread_rwlock_rdlock(&g_pools_rw);
+    AvantMongoPool *ap = NULL;
+    for (size_t i = 0; i < g_pools_cap; i++) {
+        if (g_pools[i].id == id) {
+            ap = g_pools[i].pool;
+            break;
+        }
+    }
+    if (!ap || atomic_load_explicit(&ap->closed, memory_order_acquire) || !ap->pool) {
+        pthread_rwlock_unlock(&g_pools_rw);
+        return NULL;
+    }
+    atomic_fetch_add_explicit(&ap->refcount, 1, memory_order_relaxed);
+    pthread_rwlock_unlock(&g_pools_rw);
+    return ap;
+}
+
+static AvantMongoPool *pool_table_remove(int64_t id) {
+    if (id <= 0) return NULL;
+    pthread_rwlock_wrlock(&g_pools_rw);
+    AvantMongoPool *ap = NULL;
+    for (size_t i = 0; i < g_pools_cap; i++) {
+        if (g_pools[i].id == id) {
+            ap = g_pools[i].pool;
+            g_pools[i].id = 0;
+            g_pools[i].pool = NULL;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&g_pools_rw);
+    return ap;
+}
+
+int64_t avant_mongo_pool_new(const char *uri_str) {
+    ensure_init();
+    if (!validate_proxy_options(uri_str)) {
+        return 0;
+    }
+    bson_error_t err = {0};
+    mongoc_uri_t *uri = mongoc_uri_new_with_error(uri_str, &err);
+    if (!uri) {
+        set_redacted_uri_err(err.message);
+        return 0;
+    }
+    err.message[0] = '\0';
+    mongoc_client_pool_t *pool = mongoc_client_pool_new_with_error(uri, &err);
+    mongoc_uri_destroy(uri);
+    if (!pool) {
+        set_err(err.message[0] ? err.message : "failed to create mongodb client pool");
+        return 0;
+    }
+    AvantMongoPool *ap = (AvantMongoPool *)calloc(1, sizeof(AvantMongoPool));
+    if (!ap) {
+        mongoc_client_pool_destroy(pool);
+        set_err("out of memory");
+        return 0;
+    }
+    ap->pool = pool;
+    pthread_mutex_init(&ap->cfg_mu, NULL);
+    atomic_init(&ap->popped, 0);
+    atomic_init(&ap->refcount, 1);
+    atomic_init(&ap->closed, 0);
+    int64_t id = pool_table_insert(ap);
+    if (id <= 0) {
+        mongoc_client_pool_destroy(pool);
+        pthread_mutex_destroy(&ap->cfg_mu);
+        free(ap);
+        set_err("out of memory");
+        return 0;
+    }
+    g_last_err[0] = '\0';
+    return id;
+}
+
+int32_t avant_mongo_pool_is_closed(int64_t pool_id) {
+    if (pool_id <= 0) return 1;
+    pthread_rwlock_rdlock(&g_pools_rw);
+    int closed = 1;
+    for (size_t i = 0; i < g_pools_cap; i++) {
+        if (g_pools[i].id == pool_id) {
+            AvantMongoPool *ap = g_pools[i].pool;
+            if (ap && !atomic_load_explicit(&ap->closed, memory_order_acquire) && ap->pool) {
+                closed = 0;
+            }
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&g_pools_rw);
+    return closed;
+}
+
+void avant_mongo_pool_close(int64_t pool_id) {
+    AvantMongoPool *ap = pool_table_remove(pool_id);
+    if (!ap) return;
+    atomic_store_explicit(&ap->closed, 1, memory_order_release);
+    pool_release(ap);
+}
+
+int32_t avant_mongo_pool_set_server_api(int64_t pool_id, const char *version_str, int32_t strict, int32_t deprecation_errors) {
+    AvantMongoPool *ap = pool_acquire_by_id(pool_id);
+    if (!ap) {
+        set_err("pool closed");
+        return -1;
+    }
+    mongoc_server_api_version_t ver;
+    if (!mongoc_server_api_version_from_string(version_str, &ver)) {
+        pool_release(ap);
+        set_err("invalid server API version");
+        return -1;
+    }
+    mongoc_server_api_t *api = mongoc_server_api_new(ver);
+    if (strict >= 0) mongoc_server_api_strict(api, strict != 0);
+    if (deprecation_errors >= 0) mongoc_server_api_deprecation_errors(api, deprecation_errors != 0);
+    bson_error_t err = {0};
+    pthread_mutex_lock(&ap->cfg_mu);
+    bool ok = false;
+    if (atomic_load_explicit(&ap->popped, memory_order_acquire)) {
+        set_err("cannot set server API after first pop");
+    } else {
+        ok = mongoc_client_pool_set_server_api(ap->pool, api, &err);
+        if (!ok) set_err(err.message);
+    }
+    pthread_mutex_unlock(&ap->cfg_mu);
+    mongoc_server_api_destroy(api);
+    pool_release(ap);
+    return ok ? 0 : -1;
+}
+
+void *avant_mongo_pool_pop(int64_t pool_id) {
+    AvantMongoPool *ap = pool_acquire_by_id(pool_id);
+    if (!ap) {
+        set_err("pool closed");
+        return NULL;
+    }
+    if (!atomic_load_explicit(&ap->popped, memory_order_acquire)) {
+        pthread_mutex_lock(&ap->cfg_mu);
+        atomic_store_explicit(&ap->popped, 1, memory_order_release);
+        pthread_mutex_unlock(&ap->cfg_mu);
+    }
+    mongoc_client_t *client = mongoc_client_pool_pop(ap->pool);
+    if (!client) {
+        pool_release(ap);
+        set_err("failed to pop client from pool");
+        return NULL;
+    }
+    AvantMongoClient *ac = (AvantMongoClient *)calloc(1, sizeof(AvantMongoClient));
+    if (!ac) {
+        mongoc_client_pool_push(ap->pool, client);
+        pool_release(ap);
+        set_err("out of memory");
+        return NULL;
+    }
+    ac->client = client;
+    ac->owner_pool = ap; /* transfers our pool_acquire_by_id ref to ac */
+    ac->refcount = 1;
+    pthread_mutex_init(&ac->mu, NULL);
+    g_last_err[0] = '\0';
+    return ac;
 }
 
 static mongoc_write_concern_t *parse_write_concern_bson(const bson_iter_t *wc_it) {
@@ -2215,38 +2468,32 @@ void avant_mongo_gridfs_destroy(void *bucket) {
     free(gfs);
 }
 
-char *avant_mongo_gridfs_upload_hex(void *bucket, const char *filename, const char *hex, int64_t hlen, const char *opts_json, int64_t olen) {
+static char *gridfs_upload_raw(void *bucket, const char *filename, const uint8_t *bytes, size_t blen, const char *opts_json, int64_t olen) {
     AvantMongoGridFS *gfs = (AvantMongoGridFS *)bucket;
-    size_t blen = 0;
-    uint8_t *bytes = decode_hex(hex, hlen, &blen);
-    if (!bytes) return NULL;
     int oerr = 0;
     bson_t *opts = parse_json_opt(opts_json, olen, &oerr);
-    if (oerr) { free(bytes); return NULL; }
+    if (oerr) return NULL;
     bson_value_t file_id;
     bson_error_t err = {0};
     mongoc_stream_t *stream = mongoc_gridfs_bucket_open_upload_stream(gfs->bucket, filename, opts, &file_id, &err);
     if (opts) bson_destroy(opts);
     if (!stream) {
-        free(bytes);
         set_err(err.message);
         return NULL;
     }
     size_t off = 0;
     while (off < blen) {
-        ssize_t w = mongoc_stream_write(stream, bytes + off, blen - off, -1);
+        ssize_t w = mongoc_stream_write(stream, (void *)(bytes + off), blen - off, -1);
         if (w <= 0) {
             err.message[0] = '\0';
             bool has_err = mongoc_gridfs_bucket_stream_error(stream, &err);
             mongoc_stream_destroy(stream);
             bson_value_destroy(&file_id);
-            free(bytes);
             set_err((has_err && err.message[0]) ? err.message : "gridfs upload write returned zero bytes");
             return NULL;
         }
         off += (size_t)w;
     }
-    free(bytes);
     if (mongoc_stream_close(stream) != 0) {
         err.message[0] = '\0';
         bool has_err = mongoc_gridfs_bucket_stream_error(stream, &err);
@@ -2265,6 +2512,23 @@ char *avant_mongo_gridfs_upload_hex(void *bucket, const char *filename, const ch
     return out;
 }
 
+char *avant_mongo_gridfs_upload_hex(void *bucket, const char *filename, const char *hex, int64_t hlen, const char *opts_json, int64_t olen) {
+    size_t blen = 0;
+    uint8_t *bytes = decode_hex(hex, hlen, &blen);
+    if (!bytes) return NULL;
+    char *out = gridfs_upload_raw(bucket, filename, bytes, blen, opts_json, olen);
+    free(bytes);
+    return out;
+}
+
+char *avant_mongo_gridfs_upload_bytes(void *bucket, const char *filename, const uint8_t *data, int64_t dlen, const char *opts_json, int64_t olen) {
+    if (dlen < 0 || (!data && dlen > 0)) {
+        set_err("invalid byte buffer");
+        return NULL;
+    }
+    return gridfs_upload_raw(bucket, filename, data ? data : (const uint8_t *)"", (size_t)dlen, opts_json, olen);
+}
+
 static int bson_val_has_query_op(const bson_value_t *val) {
     if (!val || val->value_type != BSON_TYPE_DOCUMENT) return 0;
     bson_t sub;
@@ -2278,14 +2542,15 @@ static int bson_val_has_query_op(const bson_value_t *val) {
     return 0;
 }
 
-char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int64_t ilen) {
+static uint8_t *gridfs_download_raw(void *bucket, const char *id_doc_json, int64_t ilen, size_t *out_len) {
+    *out_len = 0;
     /* id_doc_json is {"_id": <value>} */
     bson_t *id_doc = parse_json_req(id_doc_json, ilen);
     if (!id_doc) return NULL;
     bson_iter_t it;
     if (!bson_iter_init_find(&it, id_doc, "_id")) {
         bson_destroy(id_doc);
-        set_err("download_hex expects {\"_id\": ...}");
+        set_err("download expects {\"_id\": ...}");
         return NULL;
     }
     const bson_value_t *val = bson_iter_value(&it);
@@ -2344,9 +2609,52 @@ char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int
         len += (size_t)r;
     }
     mongoc_stream_destroy(stream);
+    *out_len = len;
+    return buf;
+}
+
+char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int64_t ilen) {
+    size_t len = 0;
+    uint8_t *buf = gridfs_download_raw(bucket, id_doc_json, ilen, &len);
+    if (!buf) return NULL;
     char *hex = encode_hex_upper(buf, len);
     free(buf);
     return hex;
+}
+
+typedef struct {
+    uint8_t *data;
+    int64_t len;
+} AvantMongoBytes;
+
+void *avant_mongo_gridfs_download_bytes(void *bucket, const char *id_doc_json, int64_t ilen) {
+    size_t len = 0;
+    uint8_t *buf = gridfs_download_raw(bucket, id_doc_json, ilen, &len);
+    if (!buf) return NULL;
+    AvantMongoBytes *ab = (AvantMongoBytes *)malloc(sizeof(AvantMongoBytes));
+    if (!ab) {
+        free(buf);
+        set_err("out of memory");
+        return NULL;
+    }
+    ab->data = buf;
+    ab->len = (int64_t)len;
+    return ab;
+}
+
+const uint8_t *avant_mongo_bytes_ptr(void *b) {
+    return b ? ((AvantMongoBytes *)b)->data : (const uint8_t *)"";
+}
+
+int64_t avant_mongo_bytes_len(void *b) {
+    return b ? ((AvantMongoBytes *)b)->len : 0;
+}
+
+void avant_mongo_bytes_free(void *b) {
+    if (!b) return;
+    AvantMongoBytes *ab = (AvantMongoBytes *)b;
+    free(ab->data);
+    free(ab);
 }
 
 int32_t avant_mongo_gridfs_delete(void *bucket, const char *id_doc_json, int64_t ilen) {

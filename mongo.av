@@ -48,7 +48,17 @@ lib MongoC {
   fun avant_mongo_gridfs_new(client: Ptr(Void), db: String, opts_json: String, olen: Int): Ptr(Void)?
   fun blocking avant_mongo_gridfs_destroy(bucket: Ptr(Void))
   fun blocking avant_mongo_gridfs_upload_hex(bucket: Ptr(Void), filename: String, hex: String, hlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_gridfs_upload_bytes(bucket: Ptr(Void), filename: String, data: String, dlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_gridfs_download_hex(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_gridfs_download_bytes(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Ptr(Void)?
+  fun avant_mongo_bytes_ptr(b: Ptr(Void)): Ptr(UInt8)
+  fun avant_mongo_bytes_len(b: Ptr(Void)): Int
+  fun avant_mongo_bytes_free(b: Ptr(Void))
+  fun blocking avant_mongo_pool_new(uri: String): Int
+  fun blocking avant_mongo_pool_is_closed(pool_id: Int): Int32
+  fun blocking avant_mongo_pool_close(pool_id: Int)
+  fun blocking avant_mongo_pool_set_server_api(pool_id: Int, version: String, strict: Int32, deprecation_errors: Int32): Int32
+  fun blocking avant_mongo_pool_pop(pool_id: Int): Ptr(Void)?
   fun blocking avant_mongo_gridfs_delete(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Int32
   fun blocking avant_mongo_gridfs_find(bucket: Ptr(Void), filter_json: String, flen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_client_bulk_write(client: Ptr(Void), wrapped_json: String, wlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
@@ -376,6 +386,9 @@ pub class Session {
   }
 
   pub fn id: Int {
+    if self.is_closed() {
+      return 0
+    }
     if h = self.handle {
       return MongoC.avant_mongo_session_id(h)
     }
@@ -452,6 +465,9 @@ pub class ChangeStream {
   }
 
   pub fn resume_token: String? {
+    if self.is_closed() {
+      return nil
+    }
     if h = self.handle {
       if tok = MongoC.avant_mongo_cs_resume_token(h) {
         return take_c_str(tok)
@@ -504,10 +520,35 @@ pub class GridFSBucket {
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
 
+  pub fn upload_bytes(filename: String, data: Bytes, opts_json: String = ""): String | MongoError {
+    h = self.active_handle()?
+    if has_nul(filename) {
+      return MongoError { msg: "invalid filename: embedded NUL byte" }
+    }
+    raw = data.to_s()
+    if out = MongoC.avant_mongo_gridfs_upload_bytes(h, filename, raw, raw.size, opts_json, opts_json.size) {
+      return take_c_str(out)
+    }
+    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  }
+
   pub fn download_hex(id_doc_json: String): String | MongoError {
     h = self.active_handle()?
     if out = MongoC.avant_mongo_gridfs_download_hex(h, id_doc_json, id_doc_json.size) {
       return take_c_str(out)
+    }
+    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  }
+
+  pub fn download_bytes(id_doc_json: String): Bytes | MongoError {
+    h = self.active_handle()?
+    if b = MongoC.avant_mongo_gridfs_download_bytes(h, id_doc_json, id_doc_json.size) {
+      defer MongoC.avant_mongo_bytes_free(b)
+      n = MongoC.avant_mongo_bytes_len(b)
+      if n == 0 {
+        return "".bytes
+      }
+      return String.from_c(MongoC.avant_mongo_bytes_ptr(b), n).bytes
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
@@ -853,10 +894,64 @@ pub class ClientEncryption {
   }
 }
 
+pub const class Pool {
+  id: Int
+
+  fn initialize(self.id) {
+    pid = self.id
+    gc.finalize(self, () {
+      MongoC.avant_mongo_pool_close(pid)
+    })
+  }
+
+  pub fn self.connect(uri: String): Pool | MongoError {
+    if has_nul(uri) {
+      return MongoError { msg: "invalid uri: embedded NUL byte" }
+    }
+    pid = MongoC.avant_mongo_pool_new(uri)
+    if pid > 0 {
+      return Pool.new(pid)
+    }
+    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  }
+
+  pub fn is_closed: Bool {
+    MongoC.avant_mongo_pool_is_closed(self.id).to_i() != 0
+  }
+
+  pub fn set_server_api(version: String, strict: Bool = false, deprecation_errors: Bool = false): Void | MongoError {
+    if has_nul(version) {
+      return MongoError { msg: "invalid server API version: embedded NUL byte" }
+    }
+    s: Int32 = if strict { 1 } else { 0 }
+    d: Int32 = if deprecation_errors { 1 } else { 0 }
+    if MongoC.avant_mongo_pool_set_server_api(self.id, version, s, d).to_i() == 0 {
+      return
+    }
+    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  }
+
+  pub fn pop: Client | MongoError {
+    if c = MongoC.avant_mongo_pool_pop(self.id) {
+      return Client.new(c)
+    }
+    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  }
+
+  pub fn close {
+    gc.unfinalize(self)
+    MongoC.avant_mongo_pool_close(self.id)
+  }
+}
+
 pub fn connect(uri: String): Client | MongoError {
   Client.connect(uri)
 }
 
 pub fn connect_with_apm(uri: String): Client | MongoError {
   Client.connect_with_apm(uri)
+}
+
+pub fn connect_pool(uri: String): Pool | MongoError {
+  Pool.connect(uri)
 }

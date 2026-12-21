@@ -8,4 +8,4 @@ pkg = ["mongoc2", "bson2"]
 
 [coverage]
 include = ["."]
-exclude = ["tests"]
+exclude = ["tests", "tools", "bench"]

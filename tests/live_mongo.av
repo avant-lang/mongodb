@@ -1,0 +1,129 @@
+// Live integration test against a real MongoDB 8.0 replica set.
+// Run with: MONGODB_URI="mongodb://127.0.0.1:27018/?replicaSet=rs0" avant run tests/live_mongo.av
+import std.process
+import std.testing
+import mongo
+
+fn is_ok(r: Void | mongo.MongoError): Bool {
+  switch r {
+    case mongo.MongoError { false }
+    else { true }
+  }
+}
+
+fn main {
+  uri = process.env("MONGODB_URI") ?? "mongodb://127.0.0.1:27017/?replicaSet=rs0"
+  t = testing.Test.new()
+
+  t.test("Live CRUD, GridFS binary Bytes roundtrip, Transactions, and 8-thread Pool", () {
+    c = mongo.connect(uri) else e {
+      t.check(false, "connect failed: ${e.message()}")
+      return nil
+    }
+    defer c.close()
+    t.check(is_ok(c.ping()), "live ping")
+
+    coll = c.collection("avant_live", "items") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer coll.close()
+    _ = coll.drop()
+
+    if ins = coll.insert_one("{\"name\":\"Ada\",\"score\":10}") {
+      t.check(ins.contains("insertedId"), "live insert_one")
+    } else e {
+      t.check(false, e.message())
+    }
+    if found = coll.find_one("{\"name\":\"Ada\"}") {
+      t.check(found.contains("Ada") && found.contains("10"), "live find_one")
+    } else e {
+      t.check(false, e.message())
+    }
+    if upd = coll.update_one("{\"name\":\"Ada\"}", "{\"$inc\":{\"score\":5}}") {
+      t.check(upd.contains("modifiedCount"), "live update_one")
+    } else e {
+      t.check(false, e.message())
+    }
+    if del = coll.delete_one("{\"name\":\"Ada\"}") {
+      t.check(del.contains("deletedCount"), "live delete_one")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // Binary Bytes GridFS roundtrip with embedded NUL bytes
+    b = c.gridfs_bucket("avant_live_gfs") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer b.close()
+    payload = "hello\u{0}world\u{0}binary!".bytes
+    if id_doc = b.upload_bytes("bin.dat", payload) {
+      if got = b.download_bytes(id_doc) {
+        t.check(got.size == payload.size && got[5] == 0 && got[11] == 0, "live GridFS upload_bytes/download_bytes preserves NUL bytes")
+      } else e {
+        t.check(false, e.message())
+      }
+      t.check(is_ok(b.delete_by_id(id_doc)), "live GridFS delete_by_id")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // Multi-document transaction on replica set
+    sess = c.start_session() else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer sess.close()
+    t.check(is_ok(sess.start_transaction()), "live start_transaction")
+    s_opts = "{\"$sessionId\":${sess.id()}}"
+    _ = coll.insert_one("{\"tx\":\"ok\"}", s_opts)
+    t.check(is_ok(sess.commit_transaction()), "live commit_transaction")
+    if cnt = coll.count_documents("{\"tx\":\"ok\"}") {
+      t.check(cnt == 1, "live transaction committed doc visible")
+    } else e {
+      t.check(false, e.message())
+    }
+    _ = coll.drop()
+
+    // 8-thread Pool concurrency
+    p = mongo.connect_pool(uri) else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer p.close()
+    tasks: Array(JoinHandle(Bool)) = []
+    for i in 0..8 {
+      idx = i
+      tasks.push(spawn {
+        ok = false
+        if pc = p.pop() {
+          defer pc.close()
+          if pcoll = pc.collection("avant_live", "pool_items") {
+            defer pcoll.close()
+            if _ = pcoll.insert_one("{\"worker\":${idx}}") {
+              if _ = pcoll.find_one("{\"worker\":${idx}}") {
+                ok = true
+              }
+            }
+          }
+        }
+        ok
+      })
+    }
+    all_ok = true
+    for task in tasks {
+      if !(task.join() ?? false) {
+        all_ok = false
+      }
+    }
+    t.check(all_ok, "live Pool 8 concurrent tasks")
+    if pcoll = c.collection("avant_live", "pool_items") {
+      defer pcoll.close()
+      _ = pcoll.drop()
+    }
+    nil
+  })
+
+  t.finish()
+}
