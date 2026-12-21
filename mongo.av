@@ -48,7 +48,7 @@ lib MongoC {
   fun avant_mongo_gridfs_new(client: Ptr(Void), db: String, opts_json: String, olen: Int): Ptr(Void)?
   fun blocking avant_mongo_gridfs_destroy(bucket: Ptr(Void))
   fun blocking avant_mongo_gridfs_upload_hex(bucket: Ptr(Void), filename: String, hex: String, hlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
-  fun blocking avant_mongo_gridfs_upload_bytes(bucket: Ptr(Void), filename: String, data: String, dlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
+  fun blocking avant_mongo_gridfs_upload_bytes(bucket: Ptr(Void), filename: String, data: Bytes, dlen: Int, opts_json: String, olen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_gridfs_download_hex(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Ptr(UInt8)?
   fun blocking avant_mongo_gridfs_download_bytes(bucket: Ptr(Void), id_doc_json: String, ilen: Int): Ptr(Void)?
   fun avant_mongo_bytes_ptr(b: Ptr(Void)): Ptr(UInt8)
@@ -525,8 +525,7 @@ pub class GridFSBucket {
     if has_nul(filename) {
       return MongoError { msg: "invalid filename: embedded NUL byte" }
     }
-    raw = data.to_s()
-    if out = MongoC.avant_mongo_gridfs_upload_bytes(h, filename, raw, raw.size, opts_json, opts_json.size) {
+    if out = MongoC.avant_mongo_gridfs_upload_bytes(h, filename, data, data.size, opts_json, opts_json.size) {
       return take_c_str(out)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
@@ -548,7 +547,7 @@ pub class GridFSBucket {
       if n == 0 {
         return "".bytes
       }
-      return String.from_c(MongoC.avant_mongo_bytes_ptr(b), n).bytes
+      return Bytes.from_c(MongoC.avant_mongo_bytes_ptr(b), n)
     }
     return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
   }
