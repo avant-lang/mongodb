@@ -120,7 +120,8 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/spec-cov
           AVANT_COVERAGE=1 avant compile tools/spec_cli.av /tmp/spec-cov/spec_cli
-          export AVANT_COVERAGE_LCOV=/tmp/spec-cov/spec.lcov
+          export AVANT_COVERAGE_LCOV="$PWD/coverage/spec.lcov"
+          mkdir -p coverage
           python3 tools/run_spec_tests.py --cli /tmp/spec-cov/spec_cli --suite bson
           python3 tools/run_spec_tests.py --cli /tmp/spec-cov/spec_cli --suite vector
           for suite in retryable-reads retryable-writes change-streams versioned-api csfle-explicit sessions causal-consistency collection-management read-write-concern; do
@@ -142,7 +143,7 @@ jobs:
                           ln, cnt = map(int, s[3:].split(","))
                           d[ln] = d.get(ln, 0) + cnt
               return d
-          spec, unit = parse("/tmp/spec-cov/spec.lcov"), parse("coverage/lcov.info")
+          spec, unit = parse("coverage/spec.lcov"), parse("coverage/lcov.info")
           all_lns = sorted(set(spec) | set(unit))
           s_hit = sum(1 for k in all_lns if spec.get(k, 0) > 0)
           u_hit = sum(1 for k in all_lns if unit.get(k, 0) > 0)
@@ -155,3 +156,25 @@ jobs:
       - name: Stop MongoDB container
         if: always()
         run: docker rm -f avant-mongo-ci || true
+
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/lcov.info') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/lcov.info
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload MongoDB spec coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/spec.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/spec.lcov
+          flags: spec
+          fail_ci_if_error: false
+          disable_search: true
