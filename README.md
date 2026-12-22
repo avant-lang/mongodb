@@ -240,6 +240,8 @@ Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Ava
 | 8-thread `Pool` `insert+find` (ops/s) | 1,295 | 1,243 | **0.96×** |
 | Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 1.3× |
 
+For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `update_one_bson`, `find_one_and_update_bson`, `replace_one_bson`, `delete_one_bson`, `bulk_write_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`, yielding **+7.8%** single-record `get` throughput in `alumna-mongo` compared to Extended JSON).
+
 Reproduce locally against any running MongoDB replica set:
 
 ```sh
