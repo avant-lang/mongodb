@@ -2,25 +2,29 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths-ignore:
       - '**.md'
       - 'LICENSE'
   pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       MONGO_IMAGE: public.ecr.aws/docker/library/mongo:8.0
       MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build dependencies
         run: |
@@ -29,7 +33,7 @@ jobs:
 
       - name: Cache mongo-c-driver 2.2.2
         id: cache-mongoc
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /usr/local/mongoc2
           key: mongoc2-2.2.2-${{ runner.os }}-${{ runner.arch }}
@@ -99,7 +103,7 @@ jobs:
         run: avant run tests/live_mongo.av
 
       - name: Cache official MongoDB specifications
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: spec/specifications
           key: mongodb-specifications-135c9d8
