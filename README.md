@@ -103,6 +103,7 @@ task = spawn {
 | --- | --- |
 | `mongo.connect_pool(uri)` / `Pool.connect(uri)` | Creates a thread-safe `mongoc_client_pool_t`. |
 | `pool.pop(): Client \| MongoError` | Checks out a `Client` from the pool (`c.close()` returns it). |
+| `pool.watch(db, coll, pipeline_json = "{\"pipeline\": []}", opts_json = "")` | Opens a collection `ChangeStream` that owns its popped `Client` and returns it to the pool on `cs.close()`. |
 | `pool.set_server_api(version, strict = false, deprecation_errors = false)` | Configures Stable API on the pool before the first `pop()`. |
 | `pool.is_closed()` / `pool.close()` | Closes the pool safely (active popped clients remain valid until returned). |
 
@@ -118,6 +119,7 @@ task = spawn {
 | Update / Replace | `update_one(filter, update, opts = "")`, `update_many(filter, update, opts = "")`, `replace_one(filter, replacement, opts = "")` |
 | Delete | `delete_one(filter, opts = "")`, `delete_many(filter, opts = "")` |
 | Atomic Find-and-Modify | `find_one_and_delete(filter, opts = "")`, `find_one_and_replace(filter, replacement, opts = "")`, `find_one_and_update(filter, update, opts = "")` |
+| Raw BSON `Bytes` Fast Path | `insert_one_bson`, `find_bson`, `find_one_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson` (zero JSON parsing/formatting via `bson_init_static`) |
 | Indexes & Lifecycle | `create_index(keys_json, opts_json = "")`, `drop_index(name, opts_json = "")`, `list_indexes(opts_json = "")`, `drop(opts_json = "")`, `close()` |
 
 ### Bulk Writes
@@ -142,6 +144,8 @@ _ = coll.insert_one("{\"account\":\"A\",\"delta\":-50}", opts)
 _ = coll.insert_one("{\"account\":\"B\",\"delta\":50}", opts)
 _ = sess.commit_transaction()
 ```
+
+Or use `sess.with_transaction((s) { ... }, opts_json = "", max_retries = 5)` for automatic abort on error and automatic retry on `TransientTransactionError` and `UnknownTransactionCommitResult`.
 
 ### Change Streams
 
@@ -186,7 +190,7 @@ _ = bucket.delete_by_id(id_doc)
 
 ## Error Handling and Safety
 
-- **Typed errors:** Fallible operations return `T | MongoError` (`e.message()`). Connection URI errors redact embedded credentials before surfacing diagnostics.
+- **Typed structured errors:** Fallible operations return `T | MongoError` with `e.message()`, `e.code`, `e.domain`, and predicates `e.is_duplicate_key()`, `e.is_not_found()`, `e.is_transient_transaction()`, and `e.is_unknown_transaction_commit()`. Connection URI errors redact embedded credentials before surfacing diagnostics.
 - **GC safepoint safety:** Every blocking network and teardown call is declared `fun blocking`, releasing Avant's GC safepoint so stop-the-world collections never stall behind MongoDB I/O.
 - **Lifecycle safety:** `Client` uses C-side reference counting so child handles (`Collection`, `Session`, `ChangeStream`, `GridFSBucket`, `ClientEncryption`) and pooled `Client`s popped from `Pool` never use-after-free even if closed out of order or finalized by GC. Child handles reject operations cleanly once their parent `Client` is closed.
 - **Boundary validation:** All string identifiers (URIs, database/collection/index/field names, filenames, KMS providers) reject embedded NUL bytes before crossing FFI.
