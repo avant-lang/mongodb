@@ -60,7 +60,7 @@ jobs:
           mkdir -p "$HOME/.avant"
           curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
             | tar -xz -C "$HOME/.avant" --strip-components=1
-          echo "$HOME/.avant/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.avant" >> "$GITHUB_PATH"
 
       - name: Format check
         run: avant format --check mongo.av tests/ tools/ bench/
