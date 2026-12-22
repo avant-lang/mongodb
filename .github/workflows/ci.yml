@@ -70,7 +70,7 @@ jobs:
         run: avant format --check mongo.av tests/ tools/ bench/
 
       - name: Unit tests with coverage
-        run: avant test --coverage
+        run: avant test --coverage --junit junit.xml
 
       - name: Start MongoDB 8.0 replica set (rs0)
         run: |
@@ -176,5 +176,17 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/spec.lcov
           flags: spec
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit.xml
+          flags: unit
+          report_type: test_results
           fail_ci_if_error: false
           disable_search: true
