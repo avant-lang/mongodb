@@ -2582,6 +2582,19 @@ fn main {
           }
           t.check(!is_ok_int(col.count_documents_bson(bad_b)), "count_documents_bson bad bson")
 
+          ins_op = Buf.new()
+          bson_f_doc(ins_op, "document", doc_b)
+          req0 = Buf.new()
+          bson_f_doc(req0, "insertOne", bson_doc(ins_op))
+          reqs_arr = Buf.new()
+          bson_f_doc(reqs_arr, "0", bson_doc(req0))
+          bulk_wrap = Buf.new()
+          bson_f_arr(bulk_wrap, "requests", bson_doc(reqs_arr))
+          bulk_b = bson_doc(bulk_wrap)
+          t.check(is_ok_bytes(col.bulk_write_bson(bulk_b)), "bulk_write_bson ok")
+          t.check(!is_ok_bytes(col.bulk_write_bson(bad_b)), "bulk_write_bson bad bson")
+          t.check(!is_ok_bytes(col.bulk_write_bson(doc_b)), "bulk_write_bson missing requests")
+
           // JSON find_one_and_update accepts "new": true and "returnDocument": "after"
           t.check(is_ok_str(col.find_one_and_update("{}", "{\"$set\":{\"a\":1}}", "{\"new\": true}")), "find_one_and_update new:true ok")
           t.check(is_ok_str(col.find_one_and_update("{}", "{\"$set\":{\"a\":1}}", "{\"returnDocument\": \"after\"}")), "find_one_and_update returnDocument:after ok")
@@ -2599,6 +2612,7 @@ fn main {
           t.check(!is_ok_bytes(col.delete_one_bson(doc_b)), "closed delete_one_bson")
           t.check(!is_ok_bytes(col.delete_many_bson(doc_b)), "closed delete_many_bson")
           t.check(!is_ok_int(col.count_documents_bson()), "closed count_documents_bson")
+          t.check(!is_ok_bytes(col.bulk_write_bson(bulk_b)), "closed bulk_write_bson")
         } else e {
           t.check(false, e.message())
         }

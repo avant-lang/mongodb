@@ -119,7 +119,7 @@ task = spawn {
 | Update / Replace | `update_one(filter, update, opts = "")`, `update_many(filter, update, opts = "")`, `replace_one(filter, replacement, opts = "")` |
 | Delete | `delete_one(filter, opts = "")`, `delete_many(filter, opts = "")` |
 | Atomic Find-and-Modify | `find_one_and_delete(filter, opts = "")`, `find_one_and_replace(filter, replacement, opts = "")`, `find_one_and_update(filter, update, opts = "")` |
-| Raw BSON `Bytes` Fast Path | `insert_one_bson`, `find_bson`, `find_one_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson` (zero JSON parsing/formatting via `bson_init_static`) |
+| Raw BSON `Bytes` Fast Path | `insert_one_bson`, `find_bson`, `find_one_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`, `bulk_write_bson` (zero JSON parsing/formatting via `bson_init_static`) |
 | Indexes & Lifecycle | `create_index(keys_json, opts_json = "")`, `drop_index(name, opts_json = "")`, `list_indexes(opts_json = "")`, `drop(opts_json = "")`, `close()` |
 
 ### Bulk Writes
@@ -236,11 +236,11 @@ Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Ava
 | `insert_one` (ops/s) | 234 | 228 (0.97×) | 245 | **1.05×** |
 | `find_one` (ops/s) | 3,992 | 3,703 (0.93×) | 3,846 | **0.96×** |
 | `update_one` (ops/s) | 242 | 234 (0.97×) | 232 | **0.96×** |
-| `bulk_write` batch-50 (docs/s) | 7,225 | 6,297 (0.87×) | — | — |
+| `bulk_write` batch-50 (docs/s) | 7,025 | 7,235 (1.03×) | 6,053 | **0.86×** |
 | 8-thread `Pool` `insert+find` (ops/s) | 1,200 | 1,280 (1.07×) | 1,228 | **1.02×** |
 | Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 16.9 MiB | 1.4× |
 
-For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the 12 raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`).
+For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the 13 raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`, `bulk_write_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`).
 
 Reproduce locally against any running MongoDB replica set:
 
@@ -250,7 +250,7 @@ MONGODB_URI="mongodb://127.0.0.1:27017/?replicaSet=rs0" sh bench/run.sh
 
 ## Testing and CI
 
-- **Offline unit & wire-protocol suite (433 assertions, 99% line/statement, 100% branch/function coverage of `mongo.av`):**
+- **Offline unit & wire-protocol suite (437 assertions, 99% line/statement, 100% branch/function coverage of `mongo.av`):**
   ```sh
   avant test --coverage
   ```

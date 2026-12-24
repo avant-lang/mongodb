@@ -21,6 +21,7 @@ lib MongoC {
   fun blocking avant_mongo_find_and_modify_bson(coll: Ptr(Void), filter: Bytes, flen: Int, upd: Bytes, ulen: Int, opts: Bytes, olen: Int, is_remove: Int32): Ptr(Void)?
   fun blocking avant_mongo_delete_bson(coll: Ptr(Void), filter: Bytes, flen: Int, opts: Bytes, olen: Int, many: Int32): Ptr(Void)?
   fun blocking avant_mongo_count_bson(coll: Ptr(Void), filter: Bytes, flen: Int, opts: Bytes, olen: Int): Int
+  fun blocking avant_mongo_bulk_write_bson(coll: Ptr(Void), wrapped: Bytes, wlen: Int, opts: Bytes, olen: Int): Ptr(Void)?
   fun avant_mongo_str_free(s: Ptr(UInt8))
   fun blocking avant_mongo_client_destroy(client: Ptr(Void))
   fun avant_mongo_get_collection(client: Ptr(Void), db: String, coll: String, opts_json: String, olen: Int): Ptr(Void)?
@@ -606,6 +607,16 @@ pub class Collection {
       return last_mongo_error()
     }
     n
+  }
+
+  pub fn bulk_write_bson(wrapped_requests_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_bulk_write_bson(h, wrapped_requests_bson, wrapped_requests_bson.size, opts_bson, opts_bson.size)
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
   }
 }
 

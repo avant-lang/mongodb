@@ -83,6 +83,50 @@ fn bson_set_v99: Bytes {
   bson_doc(f)
 }
 
+fn bson_bulk50_batch: Bytes {
+  arr_f = Buf.new(2048)
+  for j in 0..50 {
+    df = Buf.new(28)
+    df.push_byte(16)
+    df.push_str("k")
+    df.push_byte(0)
+    df.push_i32_le(j)
+    df.push_byte(2)
+    df.push_str("v")
+    df.push_byte(0)
+    df.push_i32_le(8)
+    df.push_str("payload")
+    df.push_byte(0)
+    doc_b = bson_doc(df)
+
+    op_f = Buf.new(doc_b.size + 12)
+    op_f.push_byte(3)
+    op_f.push_str("document")
+    op_f.push_byte(0)
+    op_f.push_bytes(doc_b)
+    op_b = bson_doc(op_f)
+
+    req_f = Buf.new(op_b.size + 12)
+    req_f.push_byte(3)
+    req_f.push_str("insertOne")
+    req_f.push_byte(0)
+    req_f.push_bytes(op_b)
+    req_b = bson_doc(req_f)
+
+    arr_f.push_byte(3)
+    arr_f.push_str("${j}")
+    arr_f.push_byte(0)
+    arr_f.push_bytes(req_b)
+  }
+  arr_b = bson_doc(arr_f)
+  top = Buf.new(arr_b.size + 12)
+  top.push_byte(4)
+  top.push_str("requests")
+  top.push_byte(0)
+  top.push_bytes(arr_b)
+  bson_doc(top)
+}
+
 fn main {
   uri = process.env("MONGODB_URI") ?? "mongodb://127.0.0.1:27017/?replicaSet=rs0"
   n_crud = (process.env("BENCH_CRUD") ?? "2000").to_i() ?? 2000
@@ -221,6 +265,16 @@ fn main {
   ops_bupd = (n_crud.to_f() / dt_bupd).to_i()
   _ = coll.drop()
 
+  batch_bson = bson_bulk50_batch()
+  t7b = now_ms()
+  for _i in 0..n_bulk {
+    _ = _i
+    _ = coll.bulk_write_bson(batch_bson)
+  }
+  dt_bbulk = (now_ms() - t7b).to_f() / 1000.0
+  ops_bbulk = ((n_bulk * 50).to_f() / dt_bbulk).to_i()
+  _ = coll.drop()
+
   t8 = now_ms()
   btasks: Array(JoinHandle(Int)) = []
   for tid in 0..8 {
@@ -255,5 +309,5 @@ fn main {
   }
 
   rss_bson = read_vmhwm_kib()
-  print("AVANT_BSON insert=${ops_bins} find=${ops_bfind} update=${ops_bupd} pool8_rw=${ops_bpool} rss_kib=${rss_bson}\n")
+  print("AVANT_BSON insert=${ops_bins} find=${ops_bfind} update=${ops_bupd} bulk50=${ops_bbulk} pool8_rw=${ops_bpool} rss_kib=${rss_bson}\n")
 }
