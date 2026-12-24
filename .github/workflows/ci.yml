@@ -72,6 +72,9 @@ jobs:
       - name: Unit tests with coverage
         run: avant test --coverage --junit junit.xml
 
+      - name: Mutation tests
+        run: avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 90 tests/test_mongo.av
+
       - name: Start MongoDB 8.0 replica set (rs0)
         run: |
           set -euo pipefail

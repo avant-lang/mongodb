@@ -229,18 +229,18 @@ Compiling `tools/spec_cli.av` with `AVANT_COVERAGE=1` and merging `AVANT_COVERAG
 
 ## Benchmarks
 
-Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.85.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds:
+Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds:
 
-| Workload | C (`libmongoc2 -O3`) | Avant (`--release`) | Avant / C |
-| --- | ---: | ---: | ---: |
-| `insert_one` (ops/s) | 278 | 257 | **0.92×** |
-| `find_one` (ops/s) | 3,932 | 3,616 | **0.92×** |
-| `update_one` (ops/s) | 196 | 241 | **1.23×** |
-| `bulk_write` batch-50 (docs/s) | 6,206 | 6,373 | **1.03×** |
-| 8-thread `Pool` `insert+find` (ops/s) | 1,295 | 1,243 | **0.96×** |
-| Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 1.3× |
+| Workload | C (`libmongoc2 -O3`) | Avant JSON (`--release`) | Avant Raw BSON (`*_bson`) | Raw BSON / C |
+| --- | ---: | ---: | ---: | ---: |
+| `insert_one` (ops/s) | 234 | 228 (0.97×) | 245 | **1.05×** |
+| `find_one` (ops/s) | 3,992 | 3,703 (0.93×) | 3,846 | **0.96×** |
+| `update_one` (ops/s) | 242 | 234 (0.97×) | 232 | **0.96×** |
+| `bulk_write` batch-50 (docs/s) | 7,225 | 6,297 (0.87×) | — | — |
+| 8-thread `Pool` `insert+find` (ops/s) | 1,200 | 1,280 (1.07×) | 1,228 | **1.02×** |
+| Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 16.9 MiB | 1.4× |
 
-For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `update_one_bson`, `find_one_and_update_bson`, `replace_one_bson`, `delete_one_bson`, `bulk_write_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`, yielding **+7.8%** single-record `get` throughput in `alumna-mongo` compared to Extended JSON).
+For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the 12 raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`).
 
 Reproduce locally against any running MongoDB replica set:
 
@@ -250,15 +250,19 @@ MONGODB_URI="mongodb://127.0.0.1:27017/?replicaSet=rs0" sh bench/run.sh
 
 ## Testing and CI
 
-- **Offline unit & wire-protocol suite (349 assertions, 99% line/statement, 100% branch/function coverage of `mongo.av`):**
+- **Offline unit & wire-protocol suite (433 assertions, 99% line/statement, 100% branch/function coverage of `mongo.av`):**
   ```sh
   avant test --coverage
+  ```
+- **Mutation testing gate (39/42 = 92% killed on `mongo.av`):**
+  ```sh
+  avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 90 tests/test_mongo.av
   ```
 - **Live MongoDB 8.0 integration suite:**
   ```sh
   MONGODB_URI="mongodb://127.0.0.1:27017/?replicaSet=rs0" avant run tests/live_mongo.av
   ```
-- **CI:** `.github/workflows/ci.yml` starts a MongoDB 8.0 replica set (`GLIBC_TUNABLES=glibc.pthread.rseq=1`, `enableTestCommands=1`, `acceptApiVersion2=1`, `transactionLifetimeLimitSeconds=20`, `minWaitForStreamingHelloMillis=0`), runs `avant format --check`, `avant test --coverage`, `tests/live_mongo.av`, the official MongoDB Specifications Test Suite with `AVANT_COVERAGE=1`, and reports combined Spec + Unit LCOV coverage on every push and pull request.
+- **CI:** `.github/workflows/ci.yml` starts a MongoDB 8.0 replica set (`GLIBC_TUNABLES=glibc.pthread.rseq=1`, `enableTestCommands=1`, `acceptApiVersion2=1`, `transactionLifetimeLimitSeconds=20`, `minWaitForStreamingHelloMillis=0`), runs `avant format --check`, `avant test --coverage`, the `--mutate-filter /mongo.av --mutate-min 90` mutation gate, `tests/live_mongo.av`, the official MongoDB Specifications Test Suite with `AVANT_COVERAGE=1`, and reports combined Spec + Unit LCOV coverage on every push and pull request.
 
 ## License
 

@@ -19,6 +19,70 @@ fn read_vmhwm_kib: Int {
   0
 }
 
+fn bson_doc(fields: Buf): Bytes {
+  out = Buf.new(fields.size + 5)
+  out.push_i32_le(fields.size + 5)
+  out.push_bytes(fields.to_bytes())
+  out.push_byte(0)
+  out.to_bytes()
+}
+
+fn bson_id_filter(id: Int): Bytes {
+  f = Buf.new(16)
+  f.push_byte(16)
+  f.push_str("_id")
+  f.push_byte(0)
+  f.push_i32_le(id)
+  bson_doc(f)
+}
+
+fn bson_item_doc(id: Int): Bytes {
+  f = Buf.new(32)
+  f.push_byte(16)
+  f.push_str("_id")
+  f.push_byte(0)
+  f.push_i32_le(id)
+  f.push_byte(2)
+  f.push_str("name")
+  f.push_byte(0)
+  f.push_i32_le(5)
+  f.push_str("user")
+  f.push_byte(0)
+  f.push_byte(16)
+  f.push_str("v")
+  f.push_byte(0)
+  f.push_i32_le(id)
+  bson_doc(f)
+}
+
+fn bson_pool_doc(doc_id: Int, tid: Int): Bytes {
+  f = Buf.new(24)
+  f.push_byte(16)
+  f.push_str("_id")
+  f.push_byte(0)
+  f.push_i32_le(doc_id)
+  f.push_byte(16)
+  f.push_str("w")
+  f.push_byte(0)
+  f.push_i32_le(tid)
+  bson_doc(f)
+}
+
+fn bson_set_v99: Bytes {
+  sub = Buf.new(12)
+  sub.push_byte(16)
+  sub.push_str("v")
+  sub.push_byte(0)
+  sub.push_i32_le(99)
+  sub_b = bson_doc(sub)
+  f = Buf.new(sub_b.size + 8)
+  f.push_byte(3)
+  f.push_str("$set")
+  f.push_byte(0)
+  f.push_bytes(sub_b)
+  bson_doc(f)
+}
+
 fn main {
   uri = process.env("MONGODB_URI") ?? "mongodb://127.0.0.1:27017/?replicaSet=rs0"
   n_crud = (process.env("BENCH_CRUD") ?? "2000").to_i() ?? 2000
@@ -129,6 +193,67 @@ fn main {
     _ = pcoll.drop()
   }
 
-  rss = read_vmhwm_kib()
-  print("AVANT insert=${ops_ins} find=${ops_find} update=${ops_upd} bulk50=${ops_bulk} pool8_rw=${ops_pool} rss_kib=${rss}\n")
+  rss_json = read_vmhwm_kib()
+  print("AVANT_JSON insert=${ops_ins} find=${ops_find} update=${ops_upd} bulk50=${ops_bulk} pool8_rw=${ops_pool} rss_kib=${rss_json}\n")
+
+  // 6. Raw BSON fast-path (*_bson) apples-to-apples with libmongoc2 C benchmark
+  _ = coll.drop()
+  t5 = now_ms()
+  for i in 0..n_crud {
+    _ = coll.insert_one_bson(bson_item_doc(i))
+  }
+  dt_bins = (now_ms() - t5).to_f() / 1000.0
+  ops_bins = (n_crud.to_f() / dt_bins).to_i()
+
+  t6 = now_ms()
+  for i in 0..n_crud {
+    _ = coll.find_one_bson(bson_id_filter(i))
+  }
+  dt_bfind = (now_ms() - t6).to_f() / 1000.0
+  ops_bfind = (n_crud.to_f() / dt_bfind).to_i()
+
+  upd_v99 = bson_set_v99()
+  t7 = now_ms()
+  for i in 0..n_crud {
+    _ = coll.update_one_bson(bson_id_filter(i), upd_v99)
+  }
+  dt_bupd = (now_ms() - t7).to_f() / 1000.0
+  ops_bupd = (n_crud.to_f() / dt_bupd).to_i()
+  _ = coll.drop()
+
+  t8 = now_ms()
+  btasks: Array(JoinHandle(Int)) = []
+  for tid in 0..8 {
+    id = tid
+    btasks.push(spawn {
+      done = 0
+      if pc = p.pop() {
+        defer pc.close()
+        if pcoll = pc.collection("avant_bench", "pool_items_bson") {
+          defer pcoll.close()
+          base = id * 100000
+          for i in 0..n_pool {
+            doc_id = base + i
+            _ = pcoll.insert_one_bson(bson_pool_doc(doc_id, id))
+            _ = pcoll.find_one_bson(bson_id_filter(doc_id))
+            done += 2
+          }
+        }
+      }
+      done
+    })
+  }
+  total_bpool = 0
+  for task in btasks {
+    total_bpool += task.join() ?? 0
+  }
+  dt_bpool = (now_ms() - t8).to_f() / 1000.0
+  ops_bpool = (total_bpool.to_f() / dt_bpool).to_i()
+  if pcoll = c.collection("avant_bench", "pool_items_bson") {
+    defer pcoll.close()
+    _ = pcoll.drop()
+  }
+
+  rss_bson = read_vmhwm_kib()
+  print("AVANT_BSON insert=${ops_bins} find=${ops_bfind} update=${ops_bupd} pool8_rw=${ops_bpool} rss_kib=${rss_bson}\n")
 }
