@@ -48,6 +48,7 @@ jobs:
           cmake -S /tmp/libmongocrypt-1.17.0 -B /tmp/libmongocrypt-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DBUILD_VERSION=1.17.0 \
             -DBUILD_TESTING=OFF \
             -DENABLE_ONLINE_TESTS=OFF
           cmake --build /tmp/libmongocrypt-build -j"$(nproc)"
