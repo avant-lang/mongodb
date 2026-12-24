@@ -103,6 +103,7 @@ task = spawn {
 | --- | --- |
 | `mongo.connect_pool(uri)` / `Pool.connect(uri)` | Creates a thread-safe `mongoc_client_pool_t`. |
 | `pool.pop(): Client \| MongoError` | Checks out a `Client` from the pool (`c.close()` returns it). |
+| `pool.watch(db, coll, pipeline_json = "{\"pipeline\": []}", opts_json = "")` | Opens a collection `ChangeStream` that owns its popped `Client` and returns it to the pool on `cs.close()`. |
 | `pool.set_server_api(version, strict = false, deprecation_errors = false)` | Configures Stable API on the pool before the first `pop()`. |
 | `pool.is_closed()` / `pool.close()` | Closes the pool safely (active popped clients remain valid until returned). |
 
@@ -118,6 +119,7 @@ task = spawn {
 | Update / Replace | `update_one(filter, update, opts = "")`, `update_many(filter, update, opts = "")`, `replace_one(filter, replacement, opts = "")` |
 | Delete | `delete_one(filter, opts = "")`, `delete_many(filter, opts = "")` |
 | Atomic Find-and-Modify | `find_one_and_delete(filter, opts = "")`, `find_one_and_replace(filter, replacement, opts = "")`, `find_one_and_update(filter, update, opts = "")` |
+| Raw BSON `Bytes` Fast Path | `insert_one_bson`, `find_bson`, `find_one_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`, `bulk_write_bson` (zero JSON parsing/formatting via `bson_init_static`) |
 | Indexes & Lifecycle | `create_index(keys_json, opts_json = "")`, `drop_index(name, opts_json = "")`, `list_indexes(opts_json = "")`, `drop(opts_json = "")`, `close()` |
 
 ### Bulk Writes
@@ -142,6 +144,8 @@ _ = coll.insert_one("{\"account\":\"A\",\"delta\":-50}", opts)
 _ = coll.insert_one("{\"account\":\"B\",\"delta\":50}", opts)
 _ = sess.commit_transaction()
 ```
+
+Or use `sess.with_transaction((s) { ... }, opts_json = "", max_retries = 5)` for automatic abort on error and automatic retry on `TransientTransactionError` and `UnknownTransactionCommitResult`.
 
 ### Change Streams
 
@@ -186,7 +190,7 @@ _ = bucket.delete_by_id(id_doc)
 
 ## Error Handling and Safety
 
-- **Typed errors:** Fallible operations return `T | MongoError` (`e.message()`). Connection URI errors redact embedded credentials before surfacing diagnostics.
+- **Typed structured errors:** Fallible operations return `T | MongoError` with `e.message()`, `e.code`, `e.domain`, and predicates `e.is_duplicate_key()`, `e.is_not_found()`, `e.is_transient_transaction()`, and `e.is_unknown_transaction_commit()`. Connection URI errors redact embedded credentials before surfacing diagnostics.
 - **GC safepoint safety:** Every blocking network and teardown call is declared `fun blocking`, releasing Avant's GC safepoint so stop-the-world collections never stall behind MongoDB I/O.
 - **Lifecycle safety:** `Client` uses C-side reference counting so child handles (`Collection`, `Session`, `ChangeStream`, `GridFSBucket`, `ClientEncryption`) and pooled `Client`s popped from `Pool` never use-after-free even if closed out of order or finalized by GC. Child handles reject operations cleanly once their parent `Client` is closed.
 - **Boundary validation:** All string identifiers (URIs, database/collection/index/field names, filenames, KMS providers) reject embedded NUL bytes before crossing FFI.
@@ -225,16 +229,20 @@ Compiling `tools/spec_cli.av` with `AVANT_COVERAGE=1` and merging `AVANT_COVERAG
 
 ## Benchmarks
 
-Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.85.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds:
+Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds (9-round median after warmup for `bulk_write` batch-50 to smooth WiredTiger journal checkpoint variance):
 
-| Workload | C (`libmongoc2 -O3`) | Avant (`--release`) | Avant / C |
-| --- | ---: | ---: | ---: |
-| `insert_one` (ops/s) | 278 | 257 | **0.92×** |
-| `find_one` (ops/s) | 3,932 | 3,616 | **0.92×** |
-| `update_one` (ops/s) | 196 | 241 | **1.23×** |
-| `bulk_write` batch-50 (docs/s) | 6,206 | 6,373 | **1.03×** |
-| 8-thread `Pool` `insert+find` (ops/s) | 1,295 | 1,243 | **0.96×** |
-| Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 1.3× |
+| Workload | C (`libmongoc2 -O3`) | Avant JSON (`--release`) | Avant Raw BSON (`*_bson`) | Raw BSON / C |
+| --- | ---: | ---: | ---: | ---: |
+| `insert_one` (ops/s) | 234 | 228 (0.97×) | 245 | **1.05×** |
+| `find_one` (ops/s) | 3,992 | 3,703 (0.93×) | 3,846 | **0.96×** |
+| `update_one` (ops/s) | 242 | 234 (0.97×) | 232 | **0.96×** |
+| `bulk_write` batch-50 (docs/s, 9-round median) | 7,202 | 6,854 (0.95×) | 6,949 | **0.96×** |
+| 8-thread `Pool` `insert+find` (ops/s) | 1,200 | 1,280 (1.07×) | 1,228 | **1.02×** |
+| Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 16.9 MiB | 1.4× |
+
+Single-node replica-set writes are heavily dominated by WiredTiger journal `fsync` (~4 ms/write); on a zero-disk TCP loopback MongoDB wire server isolating client/driver overhead, Raw BSON (`*_bson`) runs **1.16×** faster than JSON on `insert_one` (260 ms vs 301 ms for 5,000 ops), **1.15×** faster on `find_one` (266 ms vs 305 ms for 5,000 ops), and **1.38×** faster on `bulk_write` batch-50 (128 ms vs 176 ms for 1,000 batches / 50,000 docs). On the 9-round live `bulk_write` batch-50 run above, Raw BSON averaged **7,152 docs/s** (1.06× of C's 6,746 docs/s mean and +3.2% over JSON's 6,929 docs/s mean).
+
+For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the 13 raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`, `bulk_write_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`).
 
 Reproduce locally against any running MongoDB replica set:
 
@@ -244,15 +252,19 @@ MONGODB_URI="mongodb://127.0.0.1:27017/?replicaSet=rs0" sh bench/run.sh
 
 ## Testing and CI
 
-- **Offline unit & wire-protocol suite (349 assertions, 99% line/statement, 100% branch/function coverage of `mongo.av`):**
+- **Offline unit & wire-protocol suite (437 assertions, 99% line/statement, 100% branch/function coverage of `mongo.av`):**
   ```sh
   avant test --coverage
+  ```
+- **Mutation testing gate (39/42 = 92% killed on `mongo.av`):**
+  ```sh
+  avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 90 tests/test_mongo.av
   ```
 - **Live MongoDB 8.0 integration suite:**
   ```sh
   MONGODB_URI="mongodb://127.0.0.1:27017/?replicaSet=rs0" avant run tests/live_mongo.av
   ```
-- **CI:** `.github/workflows/ci.yml` starts a MongoDB 8.0 replica set (`GLIBC_TUNABLES=glibc.pthread.rseq=1`, `enableTestCommands=1`, `acceptApiVersion2=1`, `transactionLifetimeLimitSeconds=20`, `minWaitForStreamingHelloMillis=0`), runs `avant format --check`, `avant test --coverage`, `tests/live_mongo.av`, the official MongoDB Specifications Test Suite with `AVANT_COVERAGE=1`, and reports combined Spec + Unit LCOV coverage on every push and pull request.
+- **CI:** `.github/workflows/ci.yml` starts a MongoDB 8.0 replica set (`GLIBC_TUNABLES=glibc.pthread.rseq=1`, `enableTestCommands=1`, `acceptApiVersion2=1`, `transactionLifetimeLimitSeconds=20`, `minWaitForStreamingHelloMillis=0`), runs `avant format --check`, `avant test --coverage`, the `--mutate-filter /mongo.av --mutate-min 90` mutation gate, `tests/live_mongo.av`, the official MongoDB Specifications Test Suite with `AVANT_COVERAGE=1`, and reports combined Spec + Unit LCOV coverage on every push and pull request.
 
 ## License
 

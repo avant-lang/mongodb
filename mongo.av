@@ -8,7 +8,20 @@ lib MongoC {
   fun blocking avant_mongo_connect(uri: String, with_apm: Int32): Ptr(Void)?
   fun avant_mongo_take_events(handle: Ptr(Void)): Ptr(UInt8)
   fun avant_mongo_last_err: Ptr(UInt8)
+  fun avant_mongo_last_err_code: Int32
+  fun avant_mongo_last_err_domain: Int32
+  fun avant_mongo_last_err_flags: Int32
   fun avant_mongo_last_reply: Ptr(UInt8)
+  fun avant_mongo_is_not_found_sentinel(p: Ptr(Void)): Int32
+  fun blocking avant_mongo_insert_one_bson(coll: Ptr(Void), doc: Bytes, dlen: Int, opts: Bytes, olen: Int): Ptr(Void)?
+  fun blocking avant_mongo_find_bson(coll: Ptr(Void), filter: Bytes, flen: Int, opts: Bytes, olen: Int): Ptr(Void)?
+  fun blocking avant_mongo_find_one_bson(coll: Ptr(Void), filter: Bytes, flen: Int, opts: Bytes, olen: Int): Ptr(Void)?
+  fun blocking avant_mongo_replace_one_bson(coll: Ptr(Void), filter: Bytes, flen: Int, repl: Bytes, rlen: Int, opts: Bytes, olen: Int): Ptr(Void)?
+  fun blocking avant_mongo_update_bson(coll: Ptr(Void), filter: Bytes, flen: Int, upd: Bytes, ulen: Int, opts: Bytes, olen: Int, many: Int32): Ptr(Void)?
+  fun blocking avant_mongo_find_and_modify_bson(coll: Ptr(Void), filter: Bytes, flen: Int, upd: Bytes, ulen: Int, opts: Bytes, olen: Int, is_remove: Int32): Ptr(Void)?
+  fun blocking avant_mongo_delete_bson(coll: Ptr(Void), filter: Bytes, flen: Int, opts: Bytes, olen: Int, many: Int32): Ptr(Void)?
+  fun blocking avant_mongo_count_bson(coll: Ptr(Void), filter: Bytes, flen: Int, opts: Bytes, olen: Int): Int
+  fun blocking avant_mongo_bulk_write_bson(coll: Ptr(Void), wrapped: Bytes, wlen: Int, opts: Bytes, olen: Int): Ptr(Void)?
   fun avant_mongo_str_free(s: Ptr(UInt8))
   fun blocking avant_mongo_client_destroy(client: Ptr(Void))
   fun avant_mongo_get_collection(client: Ptr(Void), db: String, coll: String, opts_json: String, olen: Int): Ptr(Void)?
@@ -85,10 +98,68 @@ lib MongoC {
 
 pub struct MongoError: Error {
   pub msg: String
+  pub code: Int = 0
+  pub domain: Int = 0
+  pub transient_tx: Bool = false
+  pub unknown_commit: Bool = false
 
   pub fn message: String {
     self.msg
   }
+
+  pub fn is_duplicate_key: Bool {
+    self.code == 11000 || self.code == 11001 || self.msg.contains("E11000")
+  }
+
+  pub fn is_not_found: Bool {
+    self.code == 26 || self.msg.contains("ns not found") || self.msg.contains("NamespaceNotFound")
+  }
+
+  pub fn is_transient_transaction: Bool {
+    self.transient_tx
+  }
+
+  pub fn is_unknown_transaction_commit: Bool {
+    self.unknown_commit
+  }
+}
+
+fn last_mongo_error: MongoError {
+  flags = MongoC.avant_mongo_last_err_flags().to_i()
+  MongoError {
+    msg: String.from_c(MongoC.avant_mongo_last_err()),
+    code: MongoC.avant_mongo_last_err_code().to_i(),
+    domain: MongoC.avant_mongo_last_err_domain().to_i(),
+    transient_tx: (flags & 1) != 0,
+    unknown_commit: (flags & 2) != 0,
+  }
+}
+
+fn take_c_bytes(b: Ptr(Void)): Bytes {
+  defer MongoC.avant_mongo_bytes_free(b)
+  n = MongoC.avant_mongo_bytes_len(b)
+  if n == 0 {
+    return "".bytes
+  }
+  Bytes.from_c(MongoC.avant_mongo_bytes_ptr(b), n)
+}
+
+fn unpack_bson_array(raw: Bytes): Array(Bytes) | MongoError {
+  out: Array(Bytes) = []
+  pos = 0
+  n = raw.size
+  while pos < n {
+    if n - pos < 5 {
+      return MongoError { msg: "truncated bson document in cursor stream" }
+    }
+    doc_len = raw.read_i32_le(pos)
+    if doc_len < 5 || doc_len > n - pos {
+      return MongoError { msg: "invalid bson document length in cursor stream" }
+    }
+    out.push(raw.slice(pos, pos + doc_len))
+    pos += doc_len
+  }
+  out
 }
 
 fn take_c_str(p: Ptr(UInt8)): String {
@@ -104,21 +175,21 @@ pub fn bson_hex_to_canonical(hex: String): String | MongoError {
   if out = MongoC.avant_bson_hex_to_canonical(hex, hex.size) {
     return take_c_str(out)
   }
-  MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  last_mongo_error()
 }
 
 pub fn bson_hex_to_relaxed(hex: String): String | MongoError {
   if out = MongoC.avant_bson_hex_to_relaxed(hex, hex.size) {
     return take_c_str(out)
   }
-  MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  last_mongo_error()
 }
 
 pub fn bson_extjson_to_hex(extjson: String): String | MongoError {
   if out = MongoC.avant_bson_extjson_to_hex(extjson, extjson.size) {
     return take_c_str(out)
   }
-  MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  last_mongo_error()
 }
 
 fn has_nul(s: String): Bool {
@@ -137,7 +208,7 @@ pub fn parse_uri(uri: String): String | MongoError {
   if out = MongoC.avant_mongo_parse_uri(uri) {
     return take_c_str(out)
   }
-  MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+  last_mongo_error()
 }
 
 pub class Collection {
@@ -174,26 +245,32 @@ pub class Collection {
 
   pub fn insert_one(doc_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_insert_one(h, doc_json, doc_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_insert_one(h, doc_json, doc_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn insert_many(wrapped_docs_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_insert_many(h, wrapped_docs_json, wrapped_docs_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_insert_many(h, wrapped_docs_json, wrapped_docs_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn find(filter_json: String = "{}", opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_find(h, filter_json, filter_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_find(h, filter_json, filter_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn find_one(filter_json: String = "{}"): String | MongoError {
@@ -202,73 +279,90 @@ pub class Collection {
 
   pub fn find_one_and_delete(filter_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_find_and_modify(h, filter_json, filter_json.size, "", 0, opts_json, opts_json.size, 1.to_i32()) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_find_and_modify(h, filter_json, filter_json.size, "", 0, opts_json, opts_json.size, 1.to_i32())
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn find_one_and_replace(filter_json: String, replacement_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_find_and_modify(h, filter_json, filter_json.size, replacement_json, replacement_json.size, opts_json, opts_json.size, 0.to_i32()) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_find_and_modify(h, filter_json, filter_json.size, replacement_json, replacement_json.size, opts_json, opts_json.size, 0.to_i32())
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn find_one_and_update(filter_json: String, update_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_find_and_modify(h, filter_json, filter_json.size, update_json, update_json.size, opts_json, opts_json.size, 0.to_i32()) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_find_and_modify(h, filter_json, filter_json.size, update_json, update_json.size, opts_json, opts_json.size, 0.to_i32())
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn update_one(filter_json: String, update_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_update(h, filter_json, filter_json.size, update_json, update_json.size, opts_json, opts_json.size, 0.to_i32()) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_update(h, filter_json, filter_json.size, update_json, update_json.size, opts_json, opts_json.size, 0.to_i32())
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn update_many(filter_json: String, update_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_update(h, filter_json, filter_json.size, update_json, update_json.size, opts_json, opts_json.size, 1.to_i32()) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_update(h, filter_json, filter_json.size, update_json, update_json.size, opts_json, opts_json.size, 1.to_i32())
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn replace_one(filter_json: String, replacement_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_replace_one(h, filter_json, filter_json.size, replacement_json, replacement_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_replace_one(h, filter_json, filter_json.size, replacement_json, replacement_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn delete_one(filter_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_delete(h, filter_json, filter_json.size, opts_json, opts_json.size, 0.to_i32()) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_delete(h, filter_json, filter_json.size, opts_json, opts_json.size, 0.to_i32())
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn delete_many(filter_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_delete(h, filter_json, filter_json.size, opts_json, opts_json.size, 1.to_i32()) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_delete(h, filter_json, filter_json.size, opts_json, opts_json.size, 1.to_i32())
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn count_documents(filter_json: String = "{}", opts_json: String = ""): Int | MongoError {
     h = self.active_handle()?
     n = MongoC.avant_mongo_count(h, filter_json, filter_json.size, opts_json, opts_json.size)
+    _ = self.handle
     if n < 0 {
-      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+      return last_mongo_error()
     }
     return n
   }
@@ -276,8 +370,9 @@ pub class Collection {
   pub fn estimated_document_count(opts_json: String = ""): Int | MongoError {
     h = self.active_handle()?
     n = MongoC.avant_mongo_estimated_count(h, opts_json, opts_json.size)
+    _ = self.handle
     if n < 0 {
-      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+      return last_mongo_error()
     }
     return n
   }
@@ -287,42 +382,52 @@ pub class Collection {
     if has_nul(field) {
       return MongoError { msg: "invalid field: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_distinct(h, field, filter_json, filter_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_distinct(h, field, filter_json, filter_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn count(filter_json: String = "{}", opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_count_legacy(h, filter_json, filter_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_count_legacy(h, filter_json, filter_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn aggregate(pipeline_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_aggregate(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_aggregate(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn bulk_write(wrapped_requests_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_bulk_write(h, wrapped_requests_json, wrapped_requests_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_bulk_write(h, wrapped_requests_json, wrapped_requests_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn create_index(keys_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_create_index(h, keys_json, keys_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_create_index(h, keys_json, keys_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn drop_index(name: String, opts_json: String = ""): Void | MongoError {
@@ -330,34 +435,188 @@ pub class Collection {
     if has_nul(name) {
       return MongoError { msg: "invalid index name: embedded NUL byte" }
     }
-    if MongoC.avant_mongo_drop_index(h, name, opts_json, opts_json.size).to_i() == 0 {
+    rc = MongoC.avant_mongo_drop_index(h, name, opts_json, opts_json.size).to_i()
+    _ = self.handle
+    if rc == 0 {
       return
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn list_indexes(opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_list_indexes(h, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_list_indexes(h, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn drop(opts_json: String = ""): Void | MongoError {
     h = self.active_handle()?
-    if MongoC.avant_mongo_drop(h, opts_json, opts_json.size).to_i() != 0 {
-      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    rc = MongoC.avant_mongo_drop(h, opts_json, opts_json.size).to_i()
+    _ = self.handle
+    if rc != 0 {
+      return last_mongo_error()
     }
     return
   }
 
   pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
     h = self.active_handle()?
-    if cs = MongoC.avant_mongo_coll_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
-      return ChangeStream.new(cs, self.client)
+    cs = MongoC.avant_mongo_coll_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = cs {
+      return ChangeStream.new(p, self.client)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
+  }
+
+  // Raw BSON Bytes fast-path CRUD (zero JSON parsing/formatting via bson_init_static)
+
+  pub fn insert_one_bson(doc_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_insert_one_bson(h, doc_bson, doc_bson.size, opts_bson, opts_bson.size)
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn find_bson(filter_bson: Bytes = "".bytes, opts_bson: Bytes = "".bytes): Array(Bytes) | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_find_bson(h, filter_bson, filter_bson.size, opts_bson, opts_bson.size)
+    _ = self.handle
+    if b = out {
+      raw = take_c_bytes(b)
+      return unpack_bson_array(raw)
+    }
+    last_mongo_error()
+  }
+
+  pub fn find_one_bson(filter_bson: Bytes = "".bytes, opts_bson: Bytes = "".bytes): Bytes? | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_find_one_bson(h, filter_bson, filter_bson.size, opts_bson, opts_bson.size)
+    _ = self.handle
+    if b = out {
+      if MongoC.avant_mongo_is_not_found_sentinel(b).to_i() != 0 {
+        return nil
+      }
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn replace_one_bson(filter_bson: Bytes, replacement_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_replace_one_bson(h, filter_bson, filter_bson.size, replacement_bson, replacement_bson.size, opts_bson, opts_bson.size)
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn update_one_bson(filter_bson: Bytes, update_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_update_bson(h, filter_bson, filter_bson.size, update_bson, update_bson.size, opts_bson, opts_bson.size, 0.to_i32())
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn update_many_bson(filter_bson: Bytes, update_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_update_bson(h, filter_bson, filter_bson.size, update_bson, update_bson.size, opts_bson, opts_bson.size, 1.to_i32())
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn find_one_and_update_bson(filter_bson: Bytes, update_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes? | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_find_and_modify_bson(h, filter_bson, filter_bson.size, update_bson, update_bson.size, opts_bson, opts_bson.size, 0.to_i32())
+    _ = self.handle
+    if b = out {
+      if MongoC.avant_mongo_is_not_found_sentinel(b).to_i() != 0 {
+        return nil
+      }
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn find_one_and_replace_bson(filter_bson: Bytes, replacement_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes? | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_find_and_modify_bson(h, filter_bson, filter_bson.size, replacement_bson, replacement_bson.size, opts_bson, opts_bson.size, 0.to_i32())
+    _ = self.handle
+    if b = out {
+      if MongoC.avant_mongo_is_not_found_sentinel(b).to_i() != 0 {
+        return nil
+      }
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn find_one_and_delete_bson(filter_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes? | MongoError {
+    h = self.active_handle()?
+    empty = "".bytes
+    out = MongoC.avant_mongo_find_and_modify_bson(h, filter_bson, filter_bson.size, empty, 0, opts_bson, opts_bson.size, 1.to_i32())
+    _ = self.handle
+    if b = out {
+      if MongoC.avant_mongo_is_not_found_sentinel(b).to_i() != 0 {
+        return nil
+      }
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn delete_one_bson(filter_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_delete_bson(h, filter_bson, filter_bson.size, opts_bson, opts_bson.size, 0.to_i32())
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn delete_many_bson(filter_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_delete_bson(h, filter_bson, filter_bson.size, opts_bson, opts_bson.size, 1.to_i32())
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
+  }
+
+  pub fn count_documents_bson(filter_bson: Bytes = "".bytes, opts_bson: Bytes = "".bytes): Int | MongoError {
+    h = self.active_handle()?
+    n = MongoC.avant_mongo_count_bson(h, filter_bson, filter_bson.size, opts_bson, opts_bson.size)
+    _ = self.handle
+    if n < 0 {
+      return last_mongo_error()
+    }
+    n
+  }
+
+  pub fn bulk_write_bson(wrapped_requests_bson: Bytes, opts_bson: Bytes = "".bytes): Bytes | MongoError {
+    h = self.active_handle()?
+    out = MongoC.avant_mongo_bulk_write_bson(h, wrapped_requests_bson, wrapped_requests_bson.size, opts_bson, opts_bson.size)
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
+    }
+    last_mongo_error()
   }
 }
 
@@ -398,25 +657,78 @@ pub class Session {
   pub fn start_transaction(opts_json: String = ""): Void | MongoError {
     h = self.active_handle()?
     if MongoC.avant_mongo_session_start_tx(h, opts_json, opts_json.size).to_i() != 0 {
-      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+      return last_mongo_error()
     }
     return
   }
 
   pub fn commit_transaction: Void | MongoError {
     h = self.active_handle()?
-    if MongoC.avant_mongo_session_commit_tx(h).to_i() != 0 {
-      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    rc = MongoC.avant_mongo_session_commit_tx(h).to_i()
+    _ = self.handle
+    if rc != 0 {
+      return last_mongo_error()
     }
     return
   }
 
   pub fn abort_transaction: Void | MongoError {
     h = self.active_handle()?
-    if MongoC.avant_mongo_session_abort_tx(h).to_i() != 0 {
-      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    rc = MongoC.avant_mongo_session_abort_tx(h).to_i()
+    _ = self.handle
+    if rc != 0 {
+      return last_mongo_error()
     }
     return
+  }
+
+  pub fn with_transaction(body: fn(Session):(Void | MongoError), opts_json: String = "", max_retries: Int = 5): Void | MongoError {
+    attempts = if max_retries < 0 { 0 } else { max_retries }
+    attempt = 0
+    while true {
+      self.start_transaction(opts_json)?
+      switch body(self) {
+        case err: MongoError {
+          _ = self.abort_transaction()
+          if err.is_transient_transaction() && attempt < attempts {
+            attempt += 1
+            continue
+          }
+          return err
+        }
+        else {
+          commit_attempts = 0
+          committed = false
+          retry_tx = false
+          while true {
+            switch self.commit_transaction() {
+              case cerr: MongoError {
+                if cerr.is_unknown_transaction_commit() && cerr.code != 50 && commit_attempts < attempts {
+                  commit_attempts += 1
+                  continue
+                } else if cerr.is_transient_transaction() && attempt < attempts {
+                  retry_tx = true
+                  break
+                }
+                return cerr
+              }
+              else {
+                committed = true
+                break
+              }
+            }
+          }
+          if retry_tx {
+            attempt += 1
+            continue
+          }
+          if committed {
+            return
+          }
+        }
+      }
+    }
+    return MongoError { msg: "transaction retries exhausted" }
   }
 
   pub fn close {
@@ -431,8 +743,9 @@ pub class Session {
 pub class ChangeStream {
   handle: Ptr(Void)?
   client: Client
+  owns_client: Bool = false
 
-  fn initialize(self.handle, self.client) {
+  fn initialize(self.handle, self.client, self.owns_client = false) {
     raw = self.handle
     gc.finalize(self, () {
       if h = raw {
@@ -454,14 +767,16 @@ pub class ChangeStream {
 
   pub fn next: String? | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_cs_next(h) {
-      s = take_c_str(out)
+    out = MongoC.avant_mongo_cs_next(h)
+    _ = self.handle
+    if p = out {
+      s = take_c_str(p)
       if s.size == 0 {
         return nil
       }
       return s
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn resume_token: String? {
@@ -481,6 +796,9 @@ pub class ChangeStream {
     if h = self.handle {
       self.handle = nil
       MongoC.avant_mongo_cs_destroy(h)
+    }
+    if self.owns_client {
+      self.client.close()
     }
   }
 }
@@ -514,10 +832,12 @@ pub class GridFSBucket {
     if has_nul(filename) {
       return MongoError { msg: "invalid filename: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_gridfs_upload_hex(h, filename, data_hex, data_hex.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_gridfs_upload_hex(h, filename, data_hex, data_hex.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn upload_bytes(filename: String, data: Bytes, opts_json: String = ""): String | MongoError {
@@ -525,47 +845,52 @@ pub class GridFSBucket {
     if has_nul(filename) {
       return MongoError { msg: "invalid filename: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_gridfs_upload_bytes(h, filename, data, data.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_gridfs_upload_bytes(h, filename, data, data.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn download_hex(id_doc_json: String): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_gridfs_download_hex(h, id_doc_json, id_doc_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_gridfs_download_hex(h, id_doc_json, id_doc_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn download_bytes(id_doc_json: String): Bytes | MongoError {
     h = self.active_handle()?
-    if b = MongoC.avant_mongo_gridfs_download_bytes(h, id_doc_json, id_doc_json.size) {
-      defer MongoC.avant_mongo_bytes_free(b)
-      n = MongoC.avant_mongo_bytes_len(b)
-      if n == 0 {
-        return "".bytes
-      }
-      return Bytes.from_c(MongoC.avant_mongo_bytes_ptr(b), n)
+    out = MongoC.avant_mongo_gridfs_download_bytes(h, id_doc_json, id_doc_json.size)
+    _ = self.handle
+    if b = out {
+      return take_c_bytes(b)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn delete_by_id(id_doc_json: String): Void | MongoError {
     h = self.active_handle()?
-    if MongoC.avant_mongo_gridfs_delete(h, id_doc_json, id_doc_json.size).to_i() != 0 {
-      return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    rc = MongoC.avant_mongo_gridfs_delete(h, id_doc_json, id_doc_json.size).to_i()
+    _ = self.handle
+    if rc != 0 {
+      return last_mongo_error()
     }
     return
   }
 
   pub fn find(filter_json: String = "{}", opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_gridfs_find(h, filter_json, filter_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_gridfs_find(h, filter_json, filter_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn close {
@@ -596,7 +921,7 @@ pub class Client {
     if c = MongoC.avant_mongo_connect(uri, 0.to_i32()) {
       return Client.new(c)
     }
-    MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    last_mongo_error()
   }
 
   pub fn self.connect_with_apm(uri: String): Client | MongoError {
@@ -606,7 +931,7 @@ pub class Client {
     if c = MongoC.avant_mongo_connect(uri, 1.to_i32()) {
       return Client.new(c)
     }
-    MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    last_mongo_error()
   }
 
   pub fn take_events: String | MongoError {
@@ -634,7 +959,7 @@ pub class Client {
     if col = MongoC.avant_mongo_get_collection(h, db, name, opts_json, opts_json.size) {
       return Collection.new(col, self)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn run_command(db: String, cmd_json: String): String | MongoError {
@@ -642,10 +967,12 @@ pub class Client {
     if has_nul(db) {
       return MongoError { msg: "invalid database name: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_command(h, db, cmd_json, cmd_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_command(h, db, cmd_json, cmd_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn database_aggregate(db: String, pipeline_json: String, opts_json: String = ""): String | MongoError {
@@ -653,10 +980,12 @@ pub class Client {
     if has_nul(db) {
       return MongoError { msg: "invalid database name: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_db_aggregate(h, db, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_db_aggregate(h, db, pipeline_json, pipeline_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn ping(db: String = "admin"): Void | MongoError {
@@ -669,7 +998,7 @@ pub class Client {
     if s = MongoC.avant_mongo_start_session(h, opts_json, opts_json.size) {
       return Session.new(s, self)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
@@ -677,7 +1006,7 @@ pub class Client {
     if cs = MongoC.avant_mongo_client_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
       return ChangeStream.new(cs, self)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn database_watch(db: String, pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
@@ -688,7 +1017,7 @@ pub class Client {
     if cs = MongoC.avant_mongo_db_watch(h, db, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
       return ChangeStream.new(cs, self)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn gridfs_bucket(db: String, opts_json: String = ""): GridFSBucket | MongoError {
@@ -699,15 +1028,17 @@ pub class Client {
     if b = MongoC.avant_mongo_gridfs_new(h, db, opts_json, opts_json.size) {
       return GridFSBucket.new(b, self)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn bulk_write(wrapped_models_json: String, opts_json: String = ""): String | MongoError {
     h = self.handle ?? return MongoError { msg: "client closed" }
-    if out = MongoC.avant_mongo_client_bulk_write(h, wrapped_models_json, wrapped_models_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_client_bulk_write(h, wrapped_models_json, wrapped_models_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn set_server_api(version: String, strict: Bool = false, deprecation_errors: Bool = false): Void | MongoError {
@@ -720,7 +1051,7 @@ pub class Client {
     if MongoC.avant_mongo_client_set_server_api(h, version, s, d).to_i() == 0 {
       return
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn create_collection(db: String, name: String, opts_json: String = ""): Void | MongoError {
@@ -728,10 +1059,12 @@ pub class Client {
     if has_nul(db) || has_nul(name) {
       return MongoError { msg: "invalid database or collection name: embedded NUL byte" }
     }
-    if MongoC.avant_mongo_create_collection(h, db, name, opts_json, opts_json.size).to_i() == 0 {
+    rc = MongoC.avant_mongo_create_collection(h, db, name, opts_json, opts_json.size).to_i()
+    _ = self.handle
+    if rc == 0 {
       return
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn list_collection_names(db: String, opts_json: String = ""): String | MongoError {
@@ -739,10 +1072,12 @@ pub class Client {
     if has_nul(db) {
       return MongoError { msg: "invalid database name: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_list_collection_names(h, db, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_list_collection_names(h, db, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn list_collections(db: String, opts_json: String = ""): String | MongoError {
@@ -750,10 +1085,12 @@ pub class Client {
     if has_nul(db) {
       return MongoError { msg: "invalid database name: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_list_collections(h, db, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_list_collections(h, db, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn client_encryption(kv_db: String, kv_coll: String, kms_providers_json: String): ClientEncryption | MongoError {
@@ -764,7 +1101,7 @@ pub class Client {
     if ce = MongoC.avant_mongo_ce_new(h, kv_db, kv_coll, kms_providers_json, kms_providers_json.size) {
       return ClientEncryption.new(ce, self)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 }
 
@@ -805,26 +1142,32 @@ pub class ClientEncryption {
     if has_nul(kms_provider) {
       return MongoError { msg: "invalid KMS provider: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_ce_create_datakey(h, kms_provider, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_create_datakey(h, kms_provider, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn get_key(keyid_doc_json: String): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_ce_get_key(h, keyid_doc_json, keyid_doc_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_get_key(h, keyid_doc_json, keyid_doc_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn get_keys: String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_ce_get_keys(h) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_get_keys(h)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn get_key_by_alt_name(alt_name: String): String | MongoError {
@@ -832,10 +1175,12 @@ pub class ClientEncryption {
     if has_nul(alt_name) {
       return MongoError { msg: "invalid alt_name: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_ce_get_key_by_alt_name(h, alt_name) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_get_key_by_alt_name(h, alt_name)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn add_key_alt_name(keyid_doc_json: String, alt_name: String): String | MongoError {
@@ -843,10 +1188,12 @@ pub class ClientEncryption {
     if has_nul(alt_name) {
       return MongoError { msg: "invalid alt_name: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_ce_add_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_add_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn remove_key_alt_name(keyid_doc_json: String, alt_name: String): String | MongoError {
@@ -854,42 +1201,52 @@ pub class ClientEncryption {
     if has_nul(alt_name) {
       return MongoError { msg: "invalid alt_name: embedded NUL byte" }
     }
-    if out = MongoC.avant_mongo_ce_remove_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_remove_key_alt_name(h, keyid_doc_json, keyid_doc_json.size, alt_name)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn delete_key(keyid_doc_json: String): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_ce_delete_key(h, keyid_doc_json, keyid_doc_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_delete_key(h, keyid_doc_json, keyid_doc_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn encrypt(val_doc_json: String, opts_json: String): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_ce_encrypt(h, val_doc_json, val_doc_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_encrypt(h, val_doc_json, val_doc_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn decrypt(ct_doc_json: String): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_ce_decrypt(h, ct_doc_json, ct_doc_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_decrypt(h, ct_doc_json, ct_doc_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn rewrap_many_data_key(filter_json: String, opts_json: String = ""): String | MongoError {
     h = self.active_handle()?
-    if out = MongoC.avant_mongo_ce_rewrap_many_datakey(h, filter_json, filter_json.size, opts_json, opts_json.size) {
-      return take_c_str(out)
+    out = MongoC.avant_mongo_ce_rewrap_many_datakey(h, filter_json, filter_json.size, opts_json, opts_json.size)
+    _ = self.handle
+    if p = out {
+      return take_c_str(p)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 }
 
@@ -911,11 +1268,13 @@ pub const class Pool {
     if pid > 0 {
       return Pool.new(pid)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn is_closed: Bool {
-    MongoC.avant_mongo_pool_is_closed(self.id).to_i() != 0
+    res = MongoC.avant_mongo_pool_is_closed(self.id).to_i() != 0
+    _ = self.id
+    res
   }
 
   pub fn set_server_api(version: String, strict: Bool = false, deprecation_errors: Bool = false): Void | MongoError {
@@ -924,17 +1283,40 @@ pub const class Pool {
     }
     s: Int32 = if strict { 1 } else { 0 }
     d: Int32 = if deprecation_errors { 1 } else { 0 }
-    if MongoC.avant_mongo_pool_set_server_api(self.id, version, s, d).to_i() == 0 {
+    rc = MongoC.avant_mongo_pool_set_server_api(self.id, version, s, d).to_i()
+    _ = self.id
+    if rc == 0 {
       return
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
   }
 
   pub fn pop: Client | MongoError {
-    if c = MongoC.avant_mongo_pool_pop(self.id) {
+    out = MongoC.avant_mongo_pool_pop(self.id)
+    _ = self.id
+    if c = out {
       return Client.new(c)
     }
-    return MongoError { msg: String.from_c(MongoC.avant_mongo_last_err()) }
+    return last_mongo_error()
+  }
+
+  pub fn watch(db: String, coll: String, pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
+    c = self.pop()?
+    col = c.collection(db, coll) else e {
+      c.close()
+      return e
+    }
+    defer col.close()
+    h = col.active_handle() else e {
+      c.close()
+      return e
+    }
+    if cs = MongoC.avant_mongo_coll_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
+      return ChangeStream.new(cs, c, true)
+    }
+    err = last_mongo_error()
+    c.close()
+    err
   }
 
   pub fn close {

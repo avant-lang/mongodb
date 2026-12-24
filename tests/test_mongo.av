@@ -3,11 +3,71 @@ import std.gc
 import std.net
 import std.sync
 import std.testing
+import std.time
 
 fn is_ok(r: Void | mongo.MongoError): Bool {
   switch r {
     case mongo.MongoError { false }
     else { true }
+  }
+}
+
+fn is_ok_bytes(r: Bytes | mongo.MongoError): Bool {
+  switch r {
+    case mongo.MongoError { false }
+    else { true }
+  }
+}
+
+fn is_ok_str(r: String | mongo.MongoError): Bool {
+  switch r {
+    case mongo.MongoError { false }
+    else { true }
+  }
+}
+
+fn is_ok_arr_bytes(r: Array(Bytes) | mongo.MongoError): Bool {
+  switch r {
+    case mongo.MongoError { false }
+    else { true }
+  }
+}
+
+fn is_ok_int(r: Int | mongo.MongoError): Bool {
+  switch r {
+    case mongo.MongoError { false }
+    else { true }
+  }
+}
+
+fn is_ok_cs(r: mongo.ChangeStream | mongo.MongoError): Bool {
+  switch r {
+    case cs: mongo.ChangeStream {
+      cs.close()
+      true
+    }
+    else { false }
+  }
+}
+
+fn is_bytes_hit(r: Bytes? | mongo.MongoError): Bool {
+  switch r {
+    case b: Bytes { b.size >= 5 }
+    else { false }
+  }
+}
+
+fn is_bytes_nil(r: Bytes? | mongo.MongoError): Bool {
+  switch r {
+    case nil { true }
+    else { false }
+  }
+}
+
+fn is_bytes_err(r: Bytes? | mongo.MongoError): Bool {
+  switch r {
+    case mongo.MongoError { true }
+    else { false }
   }
 }
 
@@ -233,6 +293,9 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
   defer conn.close()
   big_chunk_idx = 0
   bulk35_count = 0
+  tx_body_transient_left = 0
+  tx_commit_unknown_left = 0
+  tx_commit_transient_left = 0
   while true {
     if hdr = read_exact(conn, 16) {
       msg_len = hdr.read_i32_le(0)
@@ -254,14 +317,46 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "insert" {
-            n_ins = count_op_msg_docs(body)
-            if body.to_s().contains("insert_many_35") {
-              bulk35_count += n_ins
+            sbody = body.to_s()
+            if sbody.contains("tx_fail_always") {
+              lbl = Buf.new()
+              bson_f_str(lbl, "0", "TransientTransactionError")
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "always transient")
+              bson_f_i32(f, "code", 251)
+              bson_f_arr(f, "errorLabels", bson_doc(lbl))
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else if sbody.contains("tx_fail_once") && tx_body_transient_left == 0 {
+              tx_body_transient_left = 1
+              lbl = Buf.new()
+              bson_f_str(lbl, "0", "TransientTransactionError")
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "transient insert error")
+              bson_f_i32(f, "code", 251)
+              bson_f_arr(f, "errorLabels", bson_doc(lbl))
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else {
+              if sbody.contains("tx_unknown_always") {
+                tx_commit_unknown_left = 2
+              } else if sbody.contains("tx_unknown_commit") {
+                tx_commit_unknown_left = 1
+              }
+              if sbody.contains("tx_commit_transient_always") {
+                tx_commit_transient_left = 99
+              } else if sbody.contains("tx_commit_transient") && tx_commit_transient_left == 0 {
+                tx_commit_transient_left = 1
+              }
+              n_ins = count_op_msg_docs(body)
+              if sbody.contains("insert_many_35") {
+                bulk35_count += n_ins
+              }
+              f = Buf.new()
+              bson_f_i32(f, "n", n_ins)
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
             }
-            f = Buf.new()
-            bson_f_i32(f, "n", n_ins)
-            bson_f_double(f, "ok", 1.0)
-            send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "update" {
             f = Buf.new()
             bson_f_i32(f, "n", 1)
@@ -274,17 +369,37 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "findAndModify" {
-            val = Buf.new()
-            bson_f_str(val, "name", "Ada")
-            f = Buf.new()
-            bson_f_doc(f, "value", bson_doc(val))
-            bson_f_double(f, "ok", 1.0)
-            send_op_msg(conn, req_id, bson_doc(f))
+            if body.to_s().contains("empty_coll") {
+              f = Buf.new()
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else {
+              val = Buf.new()
+              bson_f_str(val, "name", "Ada")
+              f = Buf.new()
+              bson_f_doc(f, "value", bson_doc(val))
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
+            }
           } else if cmd == "count" {
-            f = Buf.new()
-            bson_f_i32(f, "n", 3)
-            bson_f_double(f, "ok", 1.0)
-            send_op_msg(conn, req_id, bson_doc(f))
+            sbody = body.to_s()
+            if sbody.contains("err_coll") {
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "mock count error")
+              bson_f_i32(f, "code", 42)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else if sbody.contains("empty_coll") {
+              f = Buf.new()
+              bson_f_i32(f, "n", 0)
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else {
+              f = Buf.new()
+              bson_f_i32(f, "n", 3)
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
+            }
           } else if cmd == "distinct" {
             arr_f = Buf.new()
             bson_f_str(arr_f, "0", "admin")
@@ -293,7 +408,11 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "find" {
-            if body.to_s().contains("datakeys") {
+            if body.to_s().contains("empty_doc_coll") {
+              send_op_msg(conn, req_id, build_cursor_reply("app.empty_doc_coll", [bson_doc(Buf.new())]))
+            } else if body.to_s().contains("empty_coll") {
+              send_op_msg(conn, req_id, build_cursor_reply("app.empty_coll", []))
+            } else if body.to_s().contains("datakeys") {
               dk_json = "{\"_id\":{\"$binary\":{\"base64\":\"bG9jYWxrZXlsb2NhbGtleQ==\",\"subType\":\"04\"}},\"keyMaterial\":{\"$binary\":{\"base64\":\"ABKBldDEoDW323yejOnIRk6YQmlD9d3eQthd16scKL75nz2LjNL9fgPDZWrFFOlqlhMCFaSrNJfGrFUjYk5JFDO7soG5Syb50k1niJoKg4ilsj0L4mpimFUtTpOr2nzZOeQtvAksEXc7gsFgq8gV7t/U3lsaXPY7I0t42DfSE8EGlPdxRjFdHnxh+OR8h7U9b8Qs5K5UuhgyeyxaBZ1Hgw==\",\"subType\":\"00\"}},\"creationDate\":{\"$date\":{\"$numberLong\":\"1641024000000\"}},\"updateDate\":{\"$date\":{\"$numberLong\":\"1641024000000\"}},\"status\":1,\"masterKey\":{\"provider\":\"local\"}}"
               if dk_hex = mongo.bson_extjson_to_hex(dk_json) {
                 send_op_msg(conn, req_id, build_cursor_reply("keyvault.datakeys", [hex_to_bytes(dk_hex)]))
@@ -341,12 +460,29 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
             next_id = if big_chunk_idx < 65 { 4242 } else { 0 }
             send_op_msg(conn, req_id, build_cursor_reply_with_id("app.bigfs.chunks", next_id, "nextBatch", docs))
           } else if cmd == "listCollections" {
-            d = Buf.new()
-            bson_f_str(d, "name", "users")
-            bson_f_str(d, "type", "collection")
-            send_op_msg(conn, req_id, build_cursor_reply("app.$cmd.listCollections", [bson_doc(d)]))
+            if body.to_s().contains("err_db") {
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "mock listCollections error")
+              bson_f_i32(f, "code", 42)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else {
+              d = Buf.new()
+              bson_f_str(d, "name", "users")
+              bson_f_str(d, "type", "collection")
+              send_op_msg(conn, req_id, build_cursor_reply("app.$cmd.listCollections", [bson_doc(d)]))
+            }
           } else if cmd == "aggregate" {
-            if body.to_s().contains("insert_many_35") {
+            sbody = body.to_s()
+            if sbody.contains("err_coll") {
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "mock aggregate error")
+              bson_f_i32(f, "code", 42)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else if sbody.contains("empty_coll") {
+              send_op_msg(conn, req_id, build_cursor_reply("app.empty_coll", []))
+            } else if sbody.contains("insert_many_35") {
               d = Buf.new()
               bson_f_i64(d, "n", bulk35_count)
               send_op_msg(conn, req_id, build_cursor_reply("app.insert_many_35", [bson_doc(d)]))
@@ -374,12 +510,60 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
             bson_f_i32(f, "nErrors", 0)
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
-          } else if cmd == "commitTransaction" || cmd == "abortTransaction" || cmd == "createIndexes" || cmd == "dropIndexes" || cmd == "create" || cmd == "endSessions" || cmd == "killCursors" {
+          } else if cmd == "commitTransaction" {
+            if tx_commit_unknown_left > 0 {
+              tx_commit_unknown_left -= 1
+              lbl = Buf.new()
+              bson_f_str(lbl, "0", "UnknownTransactionCommitResult")
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "unknown commit")
+              bson_f_i32(f, "code", 64)
+              bson_f_arr(f, "errorLabels", bson_doc(lbl))
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else if tx_commit_transient_left == 1 || tx_commit_transient_left == 99 {
+              if tx_commit_transient_left == 1 {
+                tx_commit_transient_left = 2
+              }
+              lbl = Buf.new()
+              bson_f_str(lbl, "0", "TransientTransactionError")
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "transient commit")
+              bson_f_i32(f, "code", 251)
+              bson_f_arr(f, "errorLabels", bson_doc(lbl))
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else {
+              f = Buf.new()
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
+            }
+          } else if cmd == "create" {
+            if body.to_s().contains("err_coll") {
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "mock create error")
+              bson_f_i32(f, "code", 42)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else {
+              f = Buf.new()
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
+            }
+          } else if cmd == "authenticate" || cmd == "abortTransaction" || cmd == "createIndexes" || cmd == "dropIndexes" || cmd == "endSessions" || cmd == "killCursors" {
             f = Buf.new()
             bson_f_double(f, "ok", 1.0)
             send_op_msg(conn, req_id, bson_doc(f))
           } else if cmd == "listIndexes" {
-            send_op_msg(conn, req_id, build_cursor_reply("app.fs.files", []))
+            if body.to_s().contains("err_coll") {
+              f = Buf.new()
+              bson_f_double(f, "ok", 0.0)
+              bson_f_str(f, "errmsg", "mock listIndexes error")
+              bson_f_i32(f, "code", 42)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else {
+              send_op_msg(conn, req_id, build_cursor_reply("app.fs.files", []))
+            }
           } else if cmd == "drop" {
             f = Buf.new()
             bson_f_str(f, "ns", "app.users")
@@ -2134,6 +2318,13 @@ fn main {
                         cmd = first_bson_key(body, 5)
                         if cmd == "hello" || cmd == "isMaster" || cmd == "ismaster" {
                           send_op_msg(conn, req_id, build_hello_doc())
+                        } else if cmd == "aggregate" {
+                          tok = Buf.new()
+                          bson_f_str(tok, "_data", "pool_tok1")
+                          d = Buf.new()
+                          bson_f_doc(d, "_id", bson_doc(tok))
+                          bson_f_str(d, "operationType", "insert")
+                          send_op_msg(conn, req_id, build_cursor_reply("app.users", [bson_doc(d)]))
                         } else {
                           f = Buf.new()
                           bson_f_double(f, "ok", 1.0)
@@ -2222,9 +2413,24 @@ fn main {
           }
 
           // Pop a client, close the pool, verify popped client still works and closes safely (no UAF)
+          if cs = p.watch("app", "users") {
+            if ev = cs.next() {
+              t.check(ev.size > 0, "Pool.watch next ok")
+            } else _ {
+              t.check(false, "Pool.watch next expected event")
+            }
+            t.check(!cs.resume_token().is_nil(), "Pool.watch resume_token ok")
+            cs.close()
+          } else e {
+            t.check(false, e.message())
+          }
+          t.check(!is_ok_cs(p.watch("app", "users", "{bad")), "Pool.watch bad pipeline closes popped client")
+          t.check(!is_ok_cs(p.watch("app${chr(0)}x", "users")), "Pool.watch NUL db closes popped client")
+
           if held = p.pop() {
             p.close()
             t.check(p.is_closed(), "pool reports closed after close")
+            t.check(!is_ok_cs(p.watch("app", "users")), "closed Pool.watch errors")
             if _ = p.pop() {
               t.check(false, "closed pool pop must fail")
             } else e {
@@ -2251,6 +2457,337 @@ fn main {
       }
       pm_stop_ch.send(1)
       _ = pm_srv.join()
+      nil
+    })
+
+    // --- MongoError helpers, empty counts, GridFS 0-byte download, raw BSON CRUD,
+    //     Session.with_transaction, Pool.watch, and audit fix regressions ---
+    t.test("MongoError, raw BSON, with_transaction, Pool.watch & hardening", () {
+      e_dup1 = mongo.MongoError { msg: "dup", code: 11000 }
+      e_dup2 = mongo.MongoError { msg: "dup", code: 11001 }
+      e_dup3 = mongo.MongoError { msg: "E11000 duplicate key" }
+      e_nf1 = mongo.MongoError { msg: "nf", code: 26 }
+      e_nf2 = mongo.MongoError { msg: "ns not found" }
+      e_nf3 = mongo.MongoError { msg: "NamespaceNotFound" }
+      e_tx = mongo.MongoError { msg: "tx", transient_tx: true, unknown_commit: true }
+      e_plain = mongo.MongoError { msg: "plain" }
+      t.check(e_dup1.is_duplicate_key() && e_dup2.is_duplicate_key() && e_dup3.is_duplicate_key(), "MongoError.is_duplicate_key true cases")
+      t.check(!e_plain.is_duplicate_key(), "MongoError.is_duplicate_key false case")
+      t.check(e_nf1.is_not_found() && e_nf2.is_not_found() && e_nf3.is_not_found(), "MongoError.is_not_found true cases")
+      t.check(!e_plain.is_not_found(), "MongoError.is_not_found false case")
+      t.check(e_tx.is_transient_transaction() && e_tx.is_unknown_transaction_commit(), "MongoError tx label helpers true")
+      t.check(!e_plain.is_transient_transaction() && !e_plain.is_unknown_transaction_commit(), "MongoError tx label helpers false")
+
+      if c = mongo.connect_with_apm(uri) {
+        defer c.close()
+
+        // Empty collection counts (kills < -> <= mutants on count_documents & estimated_document_count)
+        if empty_col = c.collection("app", "empty_coll") {
+          defer empty_col.close()
+          if cnt = empty_col.count_documents() {
+            t.check(cnt == 0, "empty count_documents == 0")
+          } else e {
+            t.check(false, e.message())
+          }
+          if ecnt = empty_col.estimated_document_count() {
+            t.check(ecnt == 0, "empty estimated_document_count == 0")
+          } else e {
+            t.check(false, e.message())
+          }
+          if bcnt = empty_col.count_documents_bson() {
+            t.check(bcnt == 0, "empty count_documents_bson == 0")
+          } else e {
+            t.check(false, e.message())
+          }
+          if fdocs = empty_col.find_bson() {
+            t.check(fdocs.size == 0, "empty find_bson returns 0 docs")
+          } else e {
+            t.check(false, e.message())
+          }
+          if edoc_col = c.collection("app", "empty_doc_coll") {
+            defer edoc_col.close()
+            if edocs = edoc_col.find_bson() {
+              t.check(edocs.size == 1 && edocs[0].size == 5, "find_bson unpacks 5-byte empty BSON doc")
+            } else e {
+              t.check(false, e.message())
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+          t.check(is_bytes_nil(empty_col.find_one_bson()), "empty find_one_bson returns nil")
+          doc_b = bson_doc(Buf.new())
+          t.check(is_bytes_nil(empty_col.find_one_and_update_bson(doc_b, doc_b)), "empty find_one_and_update_bson returns nil")
+          t.check(is_bytes_nil(empty_col.find_one_and_replace_bson(doc_b, doc_b)), "empty find_one_and_replace_bson returns nil")
+          t.check(is_bytes_nil(empty_col.find_one_and_delete_bson(doc_b)), "empty find_one_and_delete_bson returns nil")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // GridFS 0-byte upload & download (kills == -> != mutant in take_c_bytes / download_bytes)
+        if bkt = c.gridfs_bucket("app") {
+          defer bkt.close()
+          t.check(is_ok_str(bkt.upload_bytes("empty.bin", "".bytes)), "gridfs upload_bytes 0 bytes")
+          if dl = bkt.download_bytes("{\"_id\": 1}") {
+            t.check(dl.size == 0, "gridfs download_bytes 0 bytes returns empty Bytes")
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Raw BSON CRUD happy + invalid BSON + closed collection paths
+        if col = c.collection("app", "users") {
+          df = Buf.new()
+          bson_f_str(df, "name", "Ada")
+          doc_b = bson_doc(df)
+          uf = Buf.new()
+          bson_f_doc(uf, "$set", doc_b)
+          upd_b = bson_doc(uf)
+          bad_b = "bad".bytes
+          opts_new_f = Buf.new()
+          bson_f_bool(opts_new_f, "new", true)
+          opts_new = bson_doc(opts_new_f)
+
+          t.check(is_ok_bytes(col.insert_one_bson(doc_b)), "insert_one_bson ok")
+          t.check(!is_ok_bytes(col.insert_one_bson(bad_b)), "insert_one_bson bad bson")
+          if docs = col.find_bson(doc_b) {
+            t.check(docs.size == 1 && docs[0].size >= 5, "find_bson returns 1 raw BSON doc")
+          } else e {
+            t.check(false, e.message())
+          }
+          t.check(!is_ok_arr_bytes(col.find_bson(bad_b)), "find_bson bad bson")
+          t.check(is_bytes_hit(col.find_one_bson(doc_b)), "find_one_bson hit")
+          t.check(is_bytes_err(col.find_one_bson(bad_b)), "find_one_bson bad bson")
+          t.check(is_ok_bytes(col.replace_one_bson(doc_b, doc_b)), "replace_one_bson ok")
+          t.check(!is_ok_bytes(col.replace_one_bson(bad_b, doc_b)), "replace_one_bson bad bson")
+          t.check(is_ok_bytes(col.update_one_bson(doc_b, upd_b)), "update_one_bson ok")
+          t.check(!is_ok_bytes(col.update_one_bson(bad_b, upd_b)), "update_one_bson bad bson")
+          t.check(is_ok_bytes(col.update_many_bson(doc_b, upd_b)), "update_many_bson ok")
+          t.check(!is_ok_bytes(col.update_many_bson(bad_b, upd_b)), "update_many_bson bad bson")
+          t.check(is_bytes_hit(col.find_one_and_update_bson(doc_b, upd_b, opts_new)), "find_one_and_update_bson hit")
+          t.check(is_bytes_err(col.find_one_and_update_bson(bad_b, upd_b)), "find_one_and_update_bson bad bson")
+          t.check(is_bytes_hit(col.find_one_and_replace_bson(doc_b, doc_b, opts_new)), "find_one_and_replace_bson hit")
+          t.check(is_bytes_err(col.find_one_and_replace_bson(bad_b, doc_b)), "find_one_and_replace_bson bad bson")
+          t.check(is_bytes_hit(col.find_one_and_delete_bson(doc_b)), "find_one_and_delete_bson hit")
+          t.check(is_bytes_err(col.find_one_and_delete_bson(bad_b)), "find_one_and_delete_bson bad bson")
+          t.check(is_ok_bytes(col.delete_one_bson(doc_b)), "delete_one_bson ok")
+          t.check(!is_ok_bytes(col.delete_one_bson(bad_b)), "delete_one_bson bad bson")
+          t.check(is_ok_bytes(col.delete_many_bson(doc_b)), "delete_many_bson ok")
+          t.check(!is_ok_bytes(col.delete_many_bson(bad_b)), "delete_many_bson bad bson")
+          if n = col.count_documents_bson(doc_b) {
+            t.check(n == 2, "count_documents_bson ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          t.check(!is_ok_int(col.count_documents_bson(bad_b)), "count_documents_bson bad bson")
+
+          ins_op = Buf.new()
+          bson_f_doc(ins_op, "document", doc_b)
+          req0 = Buf.new()
+          bson_f_doc(req0, "insertOne", bson_doc(ins_op))
+          reqs_arr = Buf.new()
+          bson_f_doc(reqs_arr, "0", bson_doc(req0))
+          bulk_wrap = Buf.new()
+          bson_f_arr(bulk_wrap, "requests", bson_doc(reqs_arr))
+          bulk_b = bson_doc(bulk_wrap)
+          t.check(is_ok_bytes(col.bulk_write_bson(bulk_b)), "bulk_write_bson ok")
+          t.check(!is_ok_bytes(col.bulk_write_bson(bad_b)), "bulk_write_bson bad bson")
+          t.check(!is_ok_bytes(col.bulk_write_bson(doc_b)), "bulk_write_bson missing requests")
+
+          // JSON find_one_and_update accepts "new": true and "returnDocument": "after"
+          t.check(is_ok_str(col.find_one_and_update("{}", "{\"$set\":{\"a\":1}}", "{\"new\": true}")), "find_one_and_update new:true ok")
+          t.check(is_ok_str(col.find_one_and_update("{}", "{\"$set\":{\"a\":1}}", "{\"returnDocument\": \"after\"}")), "find_one_and_update returnDocument:after ok")
+
+          col.close()
+          t.check(!is_ok_bytes(col.insert_one_bson(doc_b)), "closed insert_one_bson")
+          t.check(!is_ok_arr_bytes(col.find_bson()), "closed find_bson")
+          t.check(is_bytes_err(col.find_one_bson()), "closed find_one_bson")
+          t.check(!is_ok_bytes(col.replace_one_bson(doc_b, doc_b)), "closed replace_one_bson")
+          t.check(!is_ok_bytes(col.update_one_bson(doc_b, upd_b)), "closed update_one_bson")
+          t.check(!is_ok_bytes(col.update_many_bson(doc_b, upd_b)), "closed update_many_bson")
+          t.check(is_bytes_err(col.find_one_and_update_bson(doc_b, upd_b)), "closed find_one_and_update_bson")
+          t.check(is_bytes_err(col.find_one_and_replace_bson(doc_b, doc_b)), "closed find_one_and_replace_bson")
+          t.check(is_bytes_err(col.find_one_and_delete_bson(doc_b)), "closed find_one_and_delete_bson")
+          t.check(!is_ok_bytes(col.delete_one_bson(doc_b)), "closed delete_one_bson")
+          t.check(!is_ok_bytes(col.delete_many_bson(doc_b)), "closed delete_many_bson")
+          t.check(!is_ok_int(col.count_documents_bson()), "closed count_documents_bson")
+          t.check(!is_ok_bytes(col.bulk_write_bson(bulk_b)), "closed bulk_write_bson")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Session.with_transaction + errorLabels (kills both last_mongo_error label mutants!)
+        if sess = c.start_session() {
+          defer sess.close()
+          t.check(is_ok(sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            col = c.collection("app", "users")?
+            defer col.close()
+            _ = col.insert_one("{\"a\": 1}", "{\"$sessionId\": ${s.id()}}")?
+            return
+          })), "with_transaction happy path")
+
+          // Non-transient body error aborts and returns error
+          switch sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            _ = s.id()
+            return mongo.MongoError { msg: "app boom", code: 999 }
+          }, "", -1) {
+            case e: mongo.MongoError {
+              t.check(e.message() == "app boom" && e.code == 999, "with_transaction propagates non-transient error")
+            }
+            else {
+              t.check(false, "with_transaction non-transient error expected")
+            }
+          }
+
+          // TransientTransactionError on body triggers retry and succeeds
+          body_tries = 0
+          t.check(is_ok(sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            body_tries += 1
+            col = c.collection("app", "tx_fail_once")?
+            defer col.close()
+            _ = col.insert_one("{\"a\": 1}", "{\"$sessionId\": ${s.id()}}")?
+            return
+          })), "with_transaction retries TransientTransactionError in body")
+          t.check(body_tries == 2, "with_transaction body retried once")
+
+          // UnknownTransactionCommitResult on commit triggers commit retry and succeeds
+          t.check(is_ok(sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            col = c.collection("app", "tx_unknown_commit")?
+            defer col.close()
+            _ = col.insert_one("{\"a\": 1}", "{\"$sessionId\": ${s.id()}}")?
+            return
+          })), "with_transaction retries UnknownTransactionCommitResult on commit")
+
+          // TransientTransactionError on commit triggers full tx retry and succeeds
+          commit_tx_tries = 0
+          t.check(is_ok(sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            commit_tx_tries += 1
+            col = c.collection("app", "tx_commit_transient")?
+            defer col.close()
+            _ = col.insert_one("{\"a\": 1}", "{\"$sessionId\": ${s.id()}}")?
+            return
+          })), "with_transaction retries TransientTransactionError on commit")
+          t.check(commit_tx_tries == 2, "with_transaction commit transient retried once")
+
+          // Retry limit enforcement: body TransientTransactionError with max_retries=1 runs exactly 2 times
+          always_body_tries = 0
+          t.check(!is_ok(sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            always_body_tries += 1
+            col = c.collection("app", "tx_fail_always")?
+            defer col.close()
+            _ = col.insert_one("{\"a\": 1}", "{\"$sessionId\": ${s.id()}}")?
+            return
+          }, "", 1)), "with_transaction body exhausts max_retries=1")
+          t.check(always_body_tries == 2, "with_transaction body ran exactly 2 attempts for max_retries=1")
+
+          // Retry limit enforcement: commit UnknownTransactionCommitResult with max_retries=1 exhausts
+          t.check(!is_ok(sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            col = c.collection("app", "tx_unknown_always")?
+            defer col.close()
+            _ = col.insert_one("{\"a\": 1}", "{\"$sessionId\": ${s.id()}}")?
+            return
+          }, "", 1)), "with_transaction commit unknown exhausts max_retries=1")
+
+          // Retry limit enforcement: commit TransientTransactionError with max_retries=1 runs exactly 2 times
+          always_commit_tries = 0
+          t.check(!is_ok(sess.with_transaction((s: mongo.Session): Void | mongo.MongoError {
+            always_commit_tries += 1
+            col = c.collection("app", "tx_commit_transient_always")?
+            defer col.close()
+            _ = col.insert_one("{\"a\": 1}", "{\"$sessionId\": ${s.id()}}")?
+            return
+          }, "", 1)), "with_transaction commit transient exhausts max_retries=1")
+          t.check(always_commit_tries == 2, "with_transaction commit transient ran exactly 2 attempts for max_retries=1")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // set_bson_err preserves server error code == 42 on the 6 hardened operations
+        if err_col = c.collection("app", "err_coll") {
+          defer err_col.close()
+          if _ = err_col.count_documents() {
+            t.check(false, "err_coll count_documents expected error")
+          } else e {
+            t.check(e.code == 42, "count_documents preserves error code via set_bson_err")
+          }
+          if _ = err_col.estimated_document_count() {
+            t.check(false, "err_coll estimated_document_count expected error")
+          } else e {
+            t.check(e.code == 42, "estimated_document_count preserves error code via set_bson_err")
+          }
+          if _ = err_col.list_indexes() {
+            t.check(false, "err_coll list_indexes expected error")
+          } else e {
+            t.check(e.code == 42, "list_indexes preserves error code via set_bson_err")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+        switch c.create_collection("app", "err_coll") {
+          case e: mongo.MongoError {
+            t.check(e.code == 42, "create_collection preserves error code via set_bson_err")
+          }
+          else {
+            t.check(false, "create_collection err_coll expected error")
+          }
+        }
+        if _ = c.list_collection_names("err_db") {
+          t.check(false, "list_collection_names err_db expected error")
+        } else e {
+          t.check(e.code == 42, "list_collection_names preserves error code via set_bson_err")
+        }
+        if _ = c.list_collections("err_db") {
+          t.check(false, "list_collections err_db expected error")
+        } else e {
+          t.check(e.code == 42, "list_collections preserves error code via set_bson_err")
+        }
+
+        // APM sensitive command redaction
+        _ = c.take_events()
+        t.check(is_ok_str(c.run_command("admin", "{\"authenticate\": 1, \"pwd\": \"TOPSECRET_PW_999\"}")), "authenticate command ok")
+        if evs = c.take_events() {
+          t.check(evs.contains("authenticate") && !evs.contains("TOPSECRET_PW_999"), "APM redacts authenticate command body")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Concurrent GC stress during last-use blocking FFI on temporary Collection
+        gc_stop = sync.Channel(Int).new(1)
+        gc_worker = spawn {
+          while gc_stop.try_recv().is_nil() {
+            gc.collect()
+            time.sleep_ms(2)
+          }
+          true
+        }
+        gc_ok = true
+        gc_err = ""
+        for i in 0..40 {
+          _ = i
+          if tmp_col = c.collection("app", "users") {
+            if _ = tmp_col.find_one("{}") { } else e {
+              gc_ok = false
+              gc_err = e.message()
+            }
+          } else e {
+            gc_ok = false
+            gc_err = e.message()
+          }
+        }
+        gc_stop.send(1)
+        _ = gc_worker.join()
+        t.check(gc_ok, "concurrent GC during last-use blocking Collection FFI is UAF-free: " + gc_err)
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // URI credential redaction on connect_pool
+      if _ = mongo.connect_pool("mongodb://user:SECRET_POOL_PW@127.0.0.1:99999") {
+        t.check(false, "connect_pool invalid port expected error")
+      } else e {
+        t.check(!e.message().contains("SECRET_POOL_PW"), "connect_pool redacts credentials in error")
+      }
       nil
     })
 

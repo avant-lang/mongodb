@@ -122,6 +122,191 @@ fn main {
       defer pcoll.close()
       _ = pcoll.drop()
     }
+
+    // Structured MongoError (duplicate key code 11000) + with_transaction + Pool.watch + Raw BSON Bytes CRUD
+    bcoll = c.collection("avant_live", "bson_items") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer bcoll.close()
+    _ = bcoll.drop()
+
+    // Helper: minimal BSON doc {"_id": "k1", "v": 1}
+    doc_k1_v1 = Buf.new(32)
+    doc_k1_v1.push_i32_le(24)
+    doc_k1_v1.push_byte(2)
+    doc_k1_v1.push_str("_id")
+    doc_k1_v1.push_byte(0)
+    doc_k1_v1.push_i32_le(3)
+    doc_k1_v1.push_str("k1")
+    doc_k1_v1.push_byte(0)
+    doc_k1_v1.push_byte(16)
+    doc_k1_v1.push_str("v")
+    doc_k1_v1.push_byte(0)
+    doc_k1_v1.push_i32_le(1)
+    doc_k1_v1.push_byte(0)
+    d1_bytes = doc_k1_v1.to_bytes()
+
+    // Filter {"_id": "k1"}
+    flt_k1 = Buf.new(24)
+    flt_k1.push_i32_le(17)
+    flt_k1.push_byte(2)
+    flt_k1.push_str("_id")
+    flt_k1.push_byte(0)
+    flt_k1.push_i32_le(3)
+    flt_k1.push_str("k1")
+    flt_k1.push_byte(0)
+    flt_k1.push_byte(0)
+    flt_bytes = flt_k1.to_bytes()
+
+    // Replacement {"_id": "k1", "v": 2}
+    doc_k1_v2 = Buf.new(32)
+    doc_k1_v2.push_i32_le(24)
+    doc_k1_v2.push_byte(2)
+    doc_k1_v2.push_str("_id")
+    doc_k1_v2.push_byte(0)
+    doc_k1_v2.push_i32_le(3)
+    doc_k1_v2.push_str("k1")
+    doc_k1_v2.push_byte(0)
+    doc_k1_v2.push_byte(16)
+    doc_k1_v2.push_str("v")
+    doc_k1_v2.push_byte(0)
+    doc_k1_v2.push_i32_le(2)
+    doc_k1_v2.push_byte(0)
+    d2_bytes = doc_k1_v2.to_bytes()
+
+    if rep = bcoll.insert_one_bson(d1_bytes) {
+      t.check(rep.size >= 5, "live insert_one_bson")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // Duplicate key error exposes structured code 11000 and is_duplicate_key()
+    if _ = bcoll.insert_one_bson(d1_bytes) {
+      t.check(false, "expected duplicate key error")
+    } else e {
+      t.check(e.is_duplicate_key() && e.code == 11000, "structured MongoError duplicate key code 11000")
+    }
+
+    // Malformed BSON rejected cleanly
+    if _ = bcoll.insert_one_bson("bad".bytes) {
+      t.check(false, "expected malformed bson error")
+    } else _ {
+      t.check(true, "malformed BSON bytes rejected")
+    }
+
+    // find_one_bson & find_bson & count_documents_bson
+    f1_opt = bcoll.find_one_bson(flt_bytes) else e {
+      t.check(false, e.message())
+      return nil
+    }
+    if f1 = f1_opt {
+      t.check(f1.size == 24, "live find_one_bson hit")
+    } else {
+      t.check(false, "live find_one_bson unexpectedly nil")
+    }
+
+    if docs = bcoll.find_bson() {
+      t.check(docs.size == 1 && docs[0].size == 24, "live find_bson returned 1 raw BSON doc")
+    } else e {
+      t.check(false, e.message())
+    }
+    if bcnt = bcoll.count_documents_bson(flt_bytes) {
+      t.check(bcnt == 1, "live count_documents_bson == 1")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // replace_one_bson + find_one_and_delete_bson + delete_one_bson
+    if _ = bcoll.replace_one_bson(flt_bytes, d2_bytes) {
+      t.check(true, "live replace_one_bson")
+    } else e {
+      t.check(false, e.message())
+    }
+    fod_opt = bcoll.find_one_and_delete_bson(flt_bytes) else e {
+      t.check(false, e.message())
+      return nil
+    }
+    t.check(!fod_opt.is_nil(), "live find_one_and_delete_bson returned deleted doc")
+    f1_miss = bcoll.find_one_bson(flt_bytes) else e {
+      t.check(false, e.message())
+      return nil
+    }
+    t.check(f1_miss.is_nil(), "live find_one_bson returns nil on miss")
+
+    // bulk_write_bson (insertOne request in raw BSON)
+    b_ins = Buf.new()
+    b_ins.push_byte(3)
+    b_ins.push_str("document")
+    b_ins.push_byte(0)
+    b_ins.push_bytes(d1_bytes)
+    b_ins_doc = Buf.new()
+    b_ins_doc.push_i32_le(b_ins.size + 5)
+    b_ins_doc.push_bytes(b_ins.to_bytes())
+    b_ins_doc.push_byte(0)
+    b_req = Buf.new()
+    b_req.push_byte(3)
+    b_req.push_str("insertOne")
+    b_req.push_byte(0)
+    b_req.push_bytes(b_ins_doc.to_bytes())
+    b_req_doc = Buf.new()
+    b_req_doc.push_i32_le(b_req.size + 5)
+    b_req_doc.push_bytes(b_req.to_bytes())
+    b_req_doc.push_byte(0)
+    b_arr = Buf.new()
+    b_arr.push_byte(3)
+    b_arr.push_str("0")
+    b_arr.push_byte(0)
+    b_arr.push_bytes(b_req_doc.to_bytes())
+    b_arr_doc = Buf.new()
+    b_arr_doc.push_i32_le(b_arr.size + 5)
+    b_arr_doc.push_bytes(b_arr.to_bytes())
+    b_arr_doc.push_byte(0)
+    b_wrap = Buf.new()
+    b_wrap.push_byte(4)
+    b_wrap.push_str("requests")
+    b_wrap.push_byte(0)
+    b_wrap.push_bytes(b_arr_doc.to_bytes())
+    b_wrap_doc = Buf.new()
+    b_wrap_doc.push_i32_le(b_wrap.size + 5)
+    b_wrap_doc.push_bytes(b_wrap.to_bytes())
+    b_wrap_doc.push_byte(0)
+    if brep = bcoll.bulk_write_bson(b_wrap_doc.to_bytes()) {
+      t.check(brep.size >= 5, "live bulk_write_bson")
+    } else e {
+      t.check(false, e.message())
+    }
+    t.check((bcoll.count_documents_bson(flt_bytes) ?? 0) == 1, "live bulk_write_bson doc visible")
+
+    // Session.with_transaction helper
+    tx_sess = c.start_session() else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer tx_sess.close()
+    tx_res = tx_sess.with_transaction((s: mongo.Session): (Void | mongo.MongoError) {
+      s_opts = "{\"$sessionId\":${s.id()}}"
+      _ = bcoll.insert_one("{\"tx_helper\":1}", s_opts)?
+      return
+    })
+    t.check(is_ok(tx_res), "live Session.with_transaction committed")
+    t.check((bcoll.count_documents("{\"tx_helper\":1}") ?? 0) == 1, "live with_transaction doc visible")
+
+    // Pool.watch (owns popped Client and releases it on cs.close())
+    pcs = p.watch("avant_live", "bson_items") else e {
+      t.check(false, "Pool.watch failed: ${e.message()}")
+      return nil
+    }
+    _ = bcoll.insert_one("{\"watched\":1}")
+    ev_opt = pcs.next() else e {
+      t.check(false, "Pool.watch next failed: ${e.message()}")
+      return nil
+    }
+    t.check(!ev_opt.is_nil(), "live Pool.watch received insert event")
+    pcs.close()
+    t.check(pcs.is_closed(), "live Pool.watch closed and returned client to pool")
+
+    _ = bcoll.drop()
     nil
   })
 

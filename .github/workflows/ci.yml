@@ -2,47 +2,66 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths-ignore:
       - '**.md'
       - 'LICENSE'
   pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       MONGO_IMAGE: public.ecr.aws/docker/library/mongo:8.0
       MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config libssl-dev libsasl2-dev zlib1g-dev libzstd-dev python3
 
-      - name: Cache mongo-c-driver 2.2.2
+      - name: Cache mongo-c-driver 2.2.2 + libmongocrypt 1.17.0
         id: cache-mongoc
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /usr/local/mongoc2
-          key: mongoc2-2.2.2-${{ runner.os }}-${{ runner.arch }}
+          key: mongoc2-2.2.2-csfle-1.17.0-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Build mongo-c-driver 2.2.2 (if not cached)
+      - name: Build libmongocrypt 1.17.0 + mongo-c-driver 2.2.2 (if not cached)
         if: steps.cache-mongoc.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          curl -fsSL https://github.com/mongodb/libmongocrypt/archive/refs/tags/1.17.0.tar.gz -o /tmp/libmongocrypt.tar.gz
+          echo "ab02791be452f649960023e6316580c4d81a6f26d6ec2280b8bf8e27ee450092  /tmp/libmongocrypt.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/libmongocrypt.tar.gz -C /tmp
+          cmake -S /tmp/libmongocrypt-1.17.0 -B /tmp/libmongocrypt-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DBUILD_VERSION=1.17.0 \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_ONLINE_TESTS=OFF
+          cmake --build /tmp/libmongocrypt-build -j"$(nproc)"
+          sudo cmake --install /tmp/libmongocrypt-build
+          rm -rf /tmp/libmongocrypt.tar.gz /tmp/libmongocrypt-1.17.0 /tmp/libmongocrypt-build
+
           curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz \
             | tar -xz -C /tmp
           cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongo-c-driver-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DCMAKE_PREFIX_PATH=/usr/local/mongoc2 \
+            -DENABLE_CLIENT_SIDE_ENCRYPTION=ON \
             -DENABLE_TESTS=OFF \
             -DENABLE_EXAMPLES=OFF \
             -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF
@@ -60,13 +79,16 @@ jobs:
           mkdir -p "$HOME/.avant"
           curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
             | tar -xz -C "$HOME/.avant" --strip-components=1
-          echo "$HOME/.avant/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.avant" >> "$GITHUB_PATH"
 
       - name: Format check
         run: avant format --check mongo.av tests/ tools/ bench/
 
       - name: Unit tests with coverage
-        run: avant test --coverage
+        run: avant test --coverage --junit junit.xml
+
+      - name: Mutation tests
+        run: avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 90 tests/test_mongo.av
 
       - name: Start MongoDB 8.0 replica set (rs0)
         run: |
@@ -99,7 +121,7 @@ jobs:
         run: avant run tests/live_mongo.av
 
       - name: Cache official MongoDB specifications
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: spec/specifications
           key: mongodb-specifications-135c9d8
@@ -116,7 +138,8 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/spec-cov
           AVANT_COVERAGE=1 avant compile tools/spec_cli.av /tmp/spec-cov/spec_cli
-          export AVANT_COVERAGE_LCOV=/tmp/spec-cov/spec.lcov
+          export AVANT_COVERAGE_LCOV="$PWD/coverage/spec.lcov"
+          mkdir -p coverage
           python3 tools/run_spec_tests.py --cli /tmp/spec-cov/spec_cli --suite bson
           python3 tools/run_spec_tests.py --cli /tmp/spec-cov/spec_cli --suite vector
           for suite in retryable-reads retryable-writes change-streams versioned-api csfle-explicit sessions causal-consistency collection-management read-write-concern; do
@@ -138,7 +161,7 @@ jobs:
                           ln, cnt = map(int, s[3:].split(","))
                           d[ln] = d.get(ln, 0) + cnt
               return d
-          spec, unit = parse("/tmp/spec-cov/spec.lcov"), parse("coverage/lcov.info")
+          spec, unit = parse("coverage/spec.lcov"), parse("coverage/lcov.info")
           all_lns = sorted(set(spec) | set(unit))
           s_hit = sum(1 for k in all_lns if spec.get(k, 0) > 0)
           u_hit = sum(1 for k in all_lns if unit.get(k, 0) > 0)
@@ -151,3 +174,37 @@ jobs:
       - name: Stop MongoDB container
         if: always()
         run: docker rm -f avant-mongo-ci || true
+
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/lcov.info') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/lcov.info
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload MongoDB spec coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/spec.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/spec.lcov
+          flags: spec
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit.xml
+          flags: unit
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
