@@ -31,22 +31,36 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config libssl-dev libsasl2-dev zlib1g-dev libzstd-dev python3
 
-      - name: Cache mongo-c-driver 2.2.2
+      - name: Cache mongo-c-driver 2.2.2 + libmongocrypt 1.17.0
         id: cache-mongoc
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /usr/local/mongoc2
-          key: mongoc2-2.2.2-${{ runner.os }}-${{ runner.arch }}
+          key: mongoc2-2.2.2-csfle-1.17.0-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Build mongo-c-driver 2.2.2 (if not cached)
+      - name: Build libmongocrypt 1.17.0 + mongo-c-driver 2.2.2 (if not cached)
         if: steps.cache-mongoc.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          curl -fsSL https://github.com/mongodb/libmongocrypt/archive/refs/tags/1.17.0.tar.gz -o /tmp/libmongocrypt.tar.gz
+          echo "ab02791be452f649960023e6316580c4d81a6f26d6ec2280b8bf8e27ee450092  /tmp/libmongocrypt.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/libmongocrypt.tar.gz -C /tmp
+          cmake -S /tmp/libmongocrypt-1.17.0 -B /tmp/libmongocrypt-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_ONLINE_TESTS=OFF
+          cmake --build /tmp/libmongocrypt-build -j"$(nproc)"
+          sudo cmake --install /tmp/libmongocrypt-build
+          rm -rf /tmp/libmongocrypt.tar.gz /tmp/libmongocrypt-1.17.0 /tmp/libmongocrypt-build
+
           curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz \
             | tar -xz -C /tmp
           cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongo-c-driver-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DCMAKE_PREFIX_PATH=/usr/local/mongoc2 \
+            -DENABLE_CLIENT_SIDE_ENCRYPTION=ON \
             -DENABLE_TESTS=OFF \
             -DENABLE_EXAMPLES=OFF \
             -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF
