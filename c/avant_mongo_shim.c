@@ -2816,6 +2816,7 @@ char *avant_mongo_gridfs_download_hex(void *bucket, const char *id_doc_json, int
 typedef struct {
     uint8_t *data;
     int64_t len;
+    int owns_data;
 } AvantMongoBytes;
 
 void *avant_mongo_gridfs_download_bytes(void *bucket, const char *id_doc_json, int64_t ilen) {
@@ -2830,6 +2831,7 @@ void *avant_mongo_gridfs_download_bytes(void *bucket, const char *id_doc_json, i
     }
     ab->data = buf;
     ab->len = (int64_t)len;
+    ab->owns_data = 1;
     return ab;
 }
 
@@ -2844,7 +2846,7 @@ int64_t avant_mongo_bytes_len(void *b) {
 void avant_mongo_bytes_free(void *b) {
     if (!b) return;
     AvantMongoBytes *ab = (AvantMongoBytes *)b;
-    free(ab->data);
+    if (ab->owns_data) free(ab->data);
     free(ab);
 }
 
@@ -3995,20 +3997,20 @@ static AvantMongoBytes *bytes_from_bson(const bson_t *doc) {
         set_err("empty bson document");
         return NULL;
     }
-    uint8_t *buf = (uint8_t *)malloc(doc->len);
-    if (!buf) {
+    size_t n = (size_t)doc->len;
+    if (n > SIZE_MAX - sizeof(AvantMongoBytes)) {
         set_err("out of memory");
         return NULL;
     }
-    memcpy(buf, bson_get_data(doc), doc->len);
-    AvantMongoBytes *ab = (AvantMongoBytes *)malloc(sizeof(AvantMongoBytes));
+    AvantMongoBytes *ab = (AvantMongoBytes *)malloc(sizeof(AvantMongoBytes) + n);
     if (!ab) {
-        free(buf);
         set_err("out of memory");
         return NULL;
     }
-    ab->data = buf;
-    ab->len = (int64_t)doc->len;
+    ab->data = (uint8_t *)(ab + 1);
+    ab->len = (int64_t)n;
+    ab->owns_data = 0;
+    memcpy(ab->data, bson_get_data(doc), n);
     return ab;
 }
 
@@ -4195,8 +4197,16 @@ void *avant_mongo_find_bson(void *coll, const uint8_t *filter_data, int64_t filt
     }
     ab->data = buf;
     ab->len = (int64_t)len;
+    ab->owns_data = 1;
     return ab;
 }
+
+static const uint8_t g_limit1_bson[20] = {
+    0x14, 0x00, 0x00, 0x00,
+    0x12, 'l', 'i', 'm', 'i', 't', 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00
+};
 
 void *avant_mongo_find_one_bson(void *coll, const uint8_t *filter_data, int64_t filter_len,
                                 const uint8_t *opts_data, int64_t opts_len) {
@@ -4211,16 +4221,21 @@ void *avant_mongo_find_one_bson(void *coll, const uint8_t *filter_data, int64_t 
         if (f_alloc) bson_destroy(&filter);
         return NULL;
     }
+    bson_t static_opts;
+    const bson_t *use_opts = NULL;
     if (!opts) {
-        opts = bson_new();
+        bson_init_static(&static_opts, g_limit1_bson, sizeof(g_limit1_bson));
+        use_opts = &static_opts;
+    } else {
+        bson_iter_t lit;
+        if (!bson_iter_init_find(&lit, opts, "limit")) {
+            BSON_APPEND_INT64(opts, "limit", 1);
+        }
+        use_opts = opts;
     }
-    bson_iter_t lit;
-    if (!bson_iter_init_find(&lit, opts, "limit")) {
-        BSON_APPEND_INT64(opts, "limit", 1);
-    }
-    mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(col->coll, &filter, opts, NULL);
+    mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(col->coll, &filter, use_opts, NULL);
     if (f_alloc) bson_destroy(&filter);
-    bson_destroy(opts);
+    if (opts) bson_destroy(opts);
 
     const bson_t *doc = NULL;
     AvantMongoBytes *ab = NULL;

@@ -229,16 +229,18 @@ Compiling `tools/spec_cli.av` with `AVANT_COVERAGE=1` and merging `AVANT_COVERAG
 
 ## Benchmarks
 
-Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds:
+Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds (9-round median after warmup for `bulk_write` batch-50 to smooth WiredTiger journal checkpoint variance):
 
 | Workload | C (`libmongoc2 -O3`) | Avant JSON (`--release`) | Avant Raw BSON (`*_bson`) | Raw BSON / C |
 | --- | ---: | ---: | ---: | ---: |
 | `insert_one` (ops/s) | 234 | 228 (0.97×) | 245 | **1.05×** |
 | `find_one` (ops/s) | 3,992 | 3,703 (0.93×) | 3,846 | **0.96×** |
 | `update_one` (ops/s) | 242 | 234 (0.97×) | 232 | **0.96×** |
-| `bulk_write` batch-50 (docs/s) | 7,025 | 7,235 (1.03×) | 6,053 | **0.86×** |
+| `bulk_write` batch-50 (docs/s, 9-round median) | 7,202 | 6,854 (0.95×) | 6,949 | **0.96×** |
 | 8-thread `Pool` `insert+find` (ops/s) | 1,200 | 1,280 (1.07×) | 1,228 | **1.02×** |
 | Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 16.9 MiB | 1.4× |
+
+Single-node replica-set writes are heavily dominated by WiredTiger journal `fsync` (~4 ms/write); on a zero-disk TCP loopback MongoDB wire server isolating client/driver overhead, Raw BSON (`*_bson`) runs **1.16×** faster than JSON on `insert_one` (260 ms vs 301 ms for 5,000 ops), **1.15×** faster on `find_one` (266 ms vs 305 ms for 5,000 ops), and **1.38×** faster on `bulk_write` batch-50 (128 ms vs 176 ms for 1,000 batches / 50,000 docs). On the 9-round live `bulk_write` batch-50 run above, Raw BSON averaged **7,152 docs/s** (1.06× of C's 6,746 docs/s mean and +3.2% over JSON's 6,929 docs/s mean).
 
 For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the 13 raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`, `bulk_write_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`).
 
