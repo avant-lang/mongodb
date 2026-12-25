@@ -49,7 +49,7 @@ Install `libmongoc2` + `libbson2` (`mongoc2` and `bson2` via `pkg-config`, versi
 
 ```toml
 [dependencies]
-mongo = { git = "https://github.com/avant-lang/avant-mongo" }
+mongo = { git = "https://github.com/avant-lang/mongodb.git" }
 ```
 
 Avant resolves `mongoc2` and `bson2` automatically via `pkg-config` and compiles `c/avant_mongo_shim.c`.
@@ -185,6 +185,7 @@ _ = bucket.delete_by_id(id_doc)
 | `mongo.bson_hex_to_canonical(hex)` | Decodes BSON hex to Canonical Extended JSON. |
 | `mongo.bson_hex_to_relaxed(hex)` | Decodes BSON hex to Relaxed Extended JSON. |
 | `mongo.bson_extjson_to_hex(json)` | Encodes Extended JSON to uppercase BSON hex. |
+| `mongo.unpack_bson_array(raw)` | Splits a concatenated raw BSON cursor `Bytes` buffer into individual BSON document `Bytes` slices with strict length/bounds validation. |
 | `mongo.parse_uri(uri)` | Parses a MongoDB connection URI into JSON metadata (with credentials redacted on error). |
 | `mongo.last_error_reply()` | Returns the last server error reply document as Extended JSON. |
 
@@ -224,23 +225,23 @@ Compiling `tools/spec_cli.av` with `AVANT_COVERAGE=1` and merging `AVANT_COVERAG
 | Source | Instrumented Lines Hit (`mongo.av`) | Coverage |
 | --- | ---: | ---: |
 | Official MongoDB Spec Suite alone | 382 / 512 | 74.61% |
-| Unit tests (`tests/test_mongo.av`) alone | 508 / 512 | 99.22% |
-| **Combined (Spec ∪ Unit)** | **509 / 512** | **99.41%** |
+| **Unit tests (`tests/test_mongo.av`) alone** | **100% Stmts / 100% Branch / 100% Funcs / 100% Lines** | **100%** |
+| **Combined (Spec ∪ Unit)** | **100%** | **100%** |
 
 ## Benchmarks
 
-Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds (9-round median after warmup for `bulk_write` batch-50 to smooth WiredTiger journal checkpoint variance):
+Measured against local Docker `mongo:8` single-node replica set (`rs0`) with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same `libmongoc2 2.2.2` (`cc -O3 -march=native`), median of 3 rounds:
 
 | Workload | C (`libmongoc2 -O3`) | Avant JSON (`--release`) | Avant Raw BSON (`*_bson`) | Raw BSON / C |
 | --- | ---: | ---: | ---: | ---: |
-| `insert_one` (ops/s) | 234 | 228 (0.97×) | 245 | **1.05×** |
-| `find_one` (ops/s) | 3,992 | 3,703 (0.93×) | 3,846 | **0.96×** |
-| `update_one` (ops/s) | 242 | 234 (0.97×) | 232 | **0.96×** |
-| `bulk_write` batch-50 (docs/s, 9-round median) | 7,202 | 6,854 (0.95×) | 6,949 | **0.96×** |
-| 8-thread `Pool` `insert+find` (ops/s) | 1,200 | 1,280 (1.07×) | 1,228 | **1.02×** |
+| `insert_one` (ops/s) | 232 | 241 (1.04×) | 229 | **0.99×** |
+| `find_one` (ops/s) | 3,997 | 3,745 (0.94×) | 3,929 | **0.98×** |
+| `update_one` (ops/s) | 209 | 226 (1.08×) | 241 | **1.15×** |
+| `bulk_write` batch-50 (docs/s) | 6,982 | 7,132 (1.02×) | 6,472 | **0.93×** |
+| 8-thread `Pool` `insert+find` (ops/s) | 1,131 | 1,280 (1.13×) | 1,259 | **1.11×** |
 | Peak RSS (`VmHWM`) | 12.0 MiB | 16.0 MiB | 16.9 MiB | 1.4× |
 
-Single-node replica-set writes are heavily dominated by WiredTiger journal `fsync` (~4 ms/write); on a zero-disk TCP loopback MongoDB wire server isolating client/driver overhead, Raw BSON (`*_bson`) runs **1.16×** faster than JSON on `insert_one` (260 ms vs 301 ms for 5,000 ops), **1.15×** faster on `find_one` (266 ms vs 305 ms for 5,000 ops), and **1.38×** faster on `bulk_write` batch-50 (128 ms vs 176 ms for 1,000 batches / 50,000 docs). On the 9-round live `bulk_write` batch-50 run above, Raw BSON averaged **7,152 docs/s** (1.06× of C's 6,746 docs/s mean and +3.2% over JSON's 6,929 docs/s mean).
+Single-node replica-set writes are heavily dominated by WiredTiger journal `fsync` (~4 ms/write); on a zero-disk TCP loopback MongoDB wire server isolating client/driver overhead, Raw BSON (`*_bson`) runs **1.16×** faster than JSON on `insert_one` (260 ms vs 301 ms for 5,000 ops), **1.15×** faster on `find_one` (266 ms vs 305 ms for 5,000 ops), and **1.38×** faster on `bulk_write` batch-50 (128 ms vs 176 ms for 1,000 batches / 50,000 docs). In a dedicated 9-round live `bulk_write` batch-50 run smoothing WiredTiger journal checkpoint variance, Raw BSON averaged **7,152 docs/s** (1.06× of C's 6,746 docs/s mean and +3.2% over JSON's 6,929 docs/s mean).
 
 For latency-sensitive workloads that want to avoid JSON parsing and formatting overhead on the wire, use the 13 raw BSON `Bytes` fast paths (`insert_one_bson`, `find_one_bson`, `find_bson`, `replace_one_bson`, `update_one_bson`, `update_many_bson`, `find_one_and_update_bson`, `find_one_and_replace_bson`, `find_one_and_delete_bson`, `delete_one_bson`, `delete_many_bson`, `count_documents_bson`, `bulk_write_bson`) together with [`avant-bson`](https://github.com/avant-lang/bson) (pure-Avant BSON encoding/decoding at **1.02×–1.45×** of C `libbson2`).
 
@@ -252,19 +253,19 @@ MONGODB_URI="mongodb://127.0.0.1:27017/?replicaSet=rs0" sh bench/run.sh
 
 ## Testing and CI
 
-- **Offline unit & wire-protocol suite (437 assertions, 99% line/statement, 100% branch/function coverage of `mongo.av`):**
+- **Offline unit & wire-protocol suite (452 assertions, 100% Stmts / 100% Branch / 100% Funcs / 100% Lines coverage of `mongo.av`):**
   ```sh
-  avant test --coverage
+  avant test --coverage --coverage-full-lines
   ```
-- **Mutation testing gate (39/42 = 92% killed on `mongo.av`):**
+- **Mutation testing gate (43/44 = 97% killed on `mongo.av`):**
   ```sh
-  avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 90 tests/test_mongo.av
+  avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 95 tests/test_mongo.av
   ```
 - **Live MongoDB 8.0 integration suite:**
   ```sh
   MONGODB_URI="mongodb://127.0.0.1:27017/?replicaSet=rs0" avant run tests/live_mongo.av
   ```
-- **CI:** `.github/workflows/ci.yml` starts a MongoDB 8.0 replica set (`GLIBC_TUNABLES=glibc.pthread.rseq=1`, `enableTestCommands=1`, `acceptApiVersion2=1`, `transactionLifetimeLimitSeconds=20`, `minWaitForStreamingHelloMillis=0`), runs `avant format --check`, `avant test --coverage`, the `--mutate-filter /mongo.av --mutate-min 90` mutation gate, `tests/live_mongo.av`, the official MongoDB Specifications Test Suite with `AVANT_COVERAGE=1`, and reports combined Spec + Unit LCOV coverage on every push and pull request.
+- **CI:** `.github/workflows/ci.yml` runs a `unit` job (format check, 100% offline coverage, `--mutate-min 95` gate, Codecov `unit` upload) and a 4-topology `live` MongoDB 8.0 matrix (`standalone`, `replicaset`, `sharded`, `load-balanced` via HAProxy + `mongos` `loadBalancerPort=27020` `send-proxy-v2`), executing `tests/live_mongo.av` on every topology and the official MongoDB Specifications Test Suite with `AVANT_COVERAGE=1` on `replicaset`.
 
 ## License
 

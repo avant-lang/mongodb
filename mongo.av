@@ -144,7 +144,7 @@ fn take_c_bytes(b: Ptr(Void)): Bytes {
   Bytes.from_c(MongoC.avant_mongo_bytes_ptr(b), n)
 }
 
-fn unpack_bson_array(raw: Bytes): Array(Bytes) | MongoError {
+pub fn unpack_bson_array(raw: Bytes): Array(Bytes) | MongoError {
   out: Array(Bytes) = []
   pos = 0
   n = raw.size
@@ -463,14 +463,18 @@ pub class Collection {
     return
   }
 
-  pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
+  fn watch_owned(pipeline_json: String, opts_json: String, owns_client: Bool): ChangeStream | MongoError {
     h = self.active_handle()?
     cs = MongoC.avant_mongo_coll_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size)
     _ = self.handle
     if p = cs {
-      return ChangeStream.new(p, self.client)
+      return ChangeStream.new(p, self.client, owns_client)
     }
     return last_mongo_error()
+  }
+
+  pub fn watch(pipeline_json: String = "{\"pipeline\": []}", opts_json: String = ""): ChangeStream | MongoError {
+    self.watch_owned(pipeline_json, opts_json, false)
   }
 
   // Raw BSON Bytes fast-path CRUD (zero JSON parsing/formatting via bson_init_static)
@@ -645,7 +649,7 @@ pub class Session {
   }
 
   pub fn id: Int {
-    if self.is_closed() {
+    if self.client.is_closed() {
       return 0
     }
     if h = self.handle {
@@ -685,7 +689,7 @@ pub class Session {
   pub fn with_transaction(body: fn(Session):(Void | MongoError), opts_json: String = "", max_retries: Int = 5): Void | MongoError {
     attempts = if max_retries < 0 { 0 } else { max_retries }
     attempt = 0
-    while true {
+    while attempt <= attempts {
       self.start_transaction(opts_json)?
       switch body(self) {
         case err: MongoError {
@@ -700,7 +704,7 @@ pub class Session {
           commit_attempts = 0
           committed = false
           retry_tx = false
-          while true {
+          while commit_attempts <= attempts {
             switch self.commit_transaction() {
               case cerr: MongoError {
                 if cerr.is_unknown_transaction_commit() && cerr.code != 50 && commit_attempts < attempts {
@@ -728,7 +732,6 @@ pub class Session {
         }
       }
     }
-    return MongoError { msg: "transaction retries exhausted" }
   }
 
   pub fn close {
@@ -1307,16 +1310,11 @@ pub const class Pool {
       return e
     }
     defer col.close()
-    h = col.active_handle() else e {
+    cs = col.watch_owned(pipeline_json, opts_json, true) else e {
       c.close()
       return e
     }
-    if cs = MongoC.avant_mongo_coll_watch(h, pipeline_json, pipeline_json.size, opts_json, opts_json.size) {
-      return ChangeStream.new(cs, c, true)
-    }
-    err = last_mongo_error()
-    c.close()
-    err
+    cs
   }
 
   pub fn close {
