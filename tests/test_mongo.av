@@ -389,6 +389,15 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
               bson_f_str(f, "errmsg", "mock count error")
               bson_f_i32(f, "code", 42)
               send_op_msg(conn, req_id, bson_doc(f))
+            } else if sbody.contains("cs_fail_coll") {
+              cur = Buf.new()
+              bson_f_i64(cur, "id", 99)
+              bson_f_str(cur, "ns", "app.cs_fail_coll")
+              bson_f_arr(cur, "firstBatch", bson_doc(Buf.new()))
+              f = Buf.new()
+              bson_f_doc(f, "cursor", bson_doc(cur))
+              bson_f_double(f, "ok", 1.0)
+              send_op_msg(conn, req_id, bson_doc(f))
             } else if sbody.contains("empty_coll") {
               f = Buf.new()
               bson_f_i32(f, "n", 0)
@@ -479,6 +488,15 @@ fn serve_mongo(conn: net.TcpConn, big_chunk: Bytes) {
               bson_f_double(f, "ok", 0.0)
               bson_f_str(f, "errmsg", "mock aggregate error")
               bson_f_i32(f, "code", 42)
+              send_op_msg(conn, req_id, bson_doc(f))
+            } else if sbody.contains("cs_fail_coll") {
+              cur = Buf.new()
+              bson_f_i64(cur, "id", 99)
+              bson_f_str(cur, "ns", "app.cs_fail_coll")
+              bson_f_arr(cur, "firstBatch", bson_doc(Buf.new()))
+              f = Buf.new()
+              bson_f_doc(f, "cursor", bson_doc(cur))
+              bson_f_double(f, "ok", 1.0)
               send_op_msg(conn, req_id, bson_doc(f))
             } else if sbody.contains("empty_coll") {
               send_op_msg(conn, req_id, build_cursor_reply("app.empty_coll", []))
@@ -2748,6 +2766,176 @@ fn main {
         t.check(is_ok_str(c.run_command("admin", "{\"authenticate\": 1, \"pwd\": \"TOPSECRET_PW_999\"}")), "authenticate command ok")
         if evs = c.take_events() {
           t.check(evs.contains("authenticate") && !evs.contains("TOPSECRET_PW_999"), "APM redacts authenticate command body")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // ChangeStream.next() server error & resume_token() == nil on open stream before batch
+        if err_col = c.collection("app", "cs_fail_coll") {
+          defer err_col.close()
+          if err_cs = err_col.watch() {
+            defer err_cs.close()
+            t.check(err_cs.resume_token().is_nil(), "open ChangeStream before batch has nil resume_token")
+            switch err_cs.next() {
+              case e: mongo.MongoError {
+                t.check(e.code == 51 && e.message().contains("resume token"), "ChangeStream.next propagates error when resume token missing")
+              }
+              else {
+                t.check(false, "cs_fail_coll ChangeStream.next expected error")
+              }
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Session.id() returns 0 when session closed while client still open, and when client closed
+        if sid_s = c.start_session() {
+          t.check(sid_s.id() > 0, "open session has positive id")
+          sid_s.close()
+          t.check(sid_s.id() == 0, "closed session has id 0")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Direct unpack_bson_array boundary & bounds checks
+        empty_u = mongo.unpack_bson_array("".bytes) else e { panic(e.message()) }
+        t.check(empty_u.size == 0, "unpack_bson_array empty -> []")
+        b5 = Buf.new(5)
+        b5.push_i32_le(5)
+        b5.push_byte(0)
+        two_docs = Buf.new(10)
+        two_docs.push_bytes(b5.to_bytes())
+        two_docs.push_bytes(b5.to_bytes())
+        u2 = mongo.unpack_bson_array(two_docs.to_bytes()) else e { panic(e.message()) }
+        t.check(u2.size == 2 && u2[0].size == 5 && u2[1].size == 5, "unpack_bson_array unpacks 2 valid docs")
+        trunc = Buf.new(8)
+        trunc.push_bytes(b5.to_bytes())
+        trunc.push_byte(1)
+        trunc.push_byte(2)
+        trunc.push_byte(3)
+        if _ = mongo.unpack_bson_array(trunc.to_bytes()) { t.check(false, "truncated tail expected error") } else _ { t.check(true, "unpack_bson_array rejects truncated trailing bytes") }
+        bad_small = Buf.new(5)
+        bad_small.push_i32_le(4)
+        bad_small.push_byte(0)
+        if _ = mongo.unpack_bson_array(bad_small.to_bytes()) { t.check(false, "doc_len < 5 expected error") } else _ { t.check(true, "unpack_bson_array rejects doc_len < 5") }
+        bad_over = Buf.new(10)
+        bad_over.push_bytes(b5.to_bytes())
+        bad_over.push_i32_le(10)
+        bad_over.push_byte(0)
+        if _ = mongo.unpack_bson_array(bad_over.to_bytes()) { t.check(false, "doc_len > n-pos expected error") } else _ { t.check(true, "unpack_bson_array rejects doc_len > remaining") }
+
+        // Raw BSON fast paths with non-empty opts (zero-copy static opts, explicit limit, copy+limit, $sessionId, bulk_write opts)
+        if bcol = c.collection("app", "users") {
+          defer bcol.close()
+          lim_opt = Buf.new(20)
+          lim_opt.push_i32_le(20)
+          lim_opt.push_byte(18)
+          lim_opt.push_str("limit")
+          lim_opt.push_byte(0)
+          lim_opt.push_i64_le(1)
+          lim_opt.push_byte(0)
+          switch bcol.find_one_bson("".bytes, lim_opt.to_bytes()) {
+            case bs: Bytes {
+              t.check(bs.size >= 5, "find_one_bson with explicit limit opts_bson ok")
+            }
+            else {
+              t.check(false, "find_one_bson with explicit limit expected doc")
+            }
+          }
+          // Non-empty opts_bson without limit exercises bson_copy(opts) + BSON_APPEND_INT64
+          bs_opt = Buf.new(24)
+          bs_opt.push_i32_le(20)
+          bs_opt.push_byte(16)
+          bs_opt.push_str("batchSize")
+          bs_opt.push_byte(0)
+          bs_opt.push_i32_le(1)
+          bs_opt.push_byte(0)
+          switch bcol.find_one_bson("".bytes, bs_opt.to_bytes()) {
+            case bs: Bytes {
+              t.check(bs.size >= 5, "find_one_bson with non-limit opts_bson ok")
+            }
+            else {
+              t.check(false, "find_one_bson with non-limit opts expected doc")
+            }
+          }
+          // Session-attached opts_bson exercises oalloc == 1 + BSON_APPEND_INT64
+          if bsess = c.start_session() {
+            defer bsess.close()
+            s_opt = Buf.new(28)
+            s_opt.push_i32_le(25)
+            s_opt.push_byte(18)
+            s_opt.push_str("$sessionId")
+            s_opt.push_byte(0)
+            s_opt.push_i64_le(bsess.id())
+            s_opt.push_byte(0)
+            switch bcol.find_one_bson("".bytes, s_opt.to_bytes()) {
+              case bs: Bytes {
+                t.check(bs.size >= 5, "find_one_bson with $sessionId opts_bson ok")
+              }
+              else {
+                t.check(false, "find_one_bson with $sessionId expected doc")
+              }
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+          if fb_lim = bcol.find_bson("".bytes, lim_opt.to_bytes()) {
+            t.check(fb_lim.size >= 1, "find_bson with zero-copy opts_bson ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          // bulk_write_bson with non-empty opts (without and with bypassDocumentValidation)
+          bw_d = Buf.new(12)
+          bw_d.push_i32_le(12)
+          bw_d.push_byte(16)
+          bw_d.push_str("k")
+          bw_d.push_byte(0)
+          bw_d.push_i32_le(1)
+          bw_d.push_byte(0)
+          bw_ins = Buf.new()
+          bw_ins.push_byte(3)
+          bw_ins.push_str("document")
+          bw_ins.push_byte(0)
+          bw_ins.push_bytes(bw_d.to_bytes())
+          bw_req = Buf.new()
+          bw_req.push_byte(3)
+          bw_req.push_str("insertOne")
+          bw_req.push_byte(0)
+          bw_req.push_bytes(bson_doc(bw_ins))
+          bw_arr = Buf.new()
+          bw_arr.push_byte(3)
+          bw_arr.push_str("0")
+          bw_arr.push_byte(0)
+          bw_arr.push_bytes(bson_doc(bw_req))
+          bw_top = Buf.new()
+          bw_top.push_byte(4)
+          bw_top.push_str("requests")
+          bw_top.push_byte(0)
+          bw_top.push_bytes(bson_doc(bw_arr))
+          bw_payload = bson_doc(bw_top)
+          ord_opt = Buf.new()
+          ord_opt.push_byte(8)
+          ord_opt.push_str("ordered")
+          ord_opt.push_byte(0)
+          ord_opt.push_byte(1)
+          if bw1 = bcol.bulk_write_bson(bw_payload, bson_doc(ord_opt)) {
+            t.check(bw1.size >= 5, "bulk_write_bson with zero-copy opts_bson ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          bdv_opt = Buf.new()
+          bdv_opt.push_byte(8)
+          bdv_opt.push_str("bypassDocumentValidation")
+          bdv_opt.push_byte(0)
+          bdv_opt.push_byte(1)
+          if bw2 = bcol.bulk_write_bson(bw_payload, bson_doc(bdv_opt)) {
+            t.check(bw2.size >= 5, "bulk_write_bson with bypassDocumentValidation opts_bson ok")
+          } else e {
+            t.check(false, e.message())
+          }
         } else e {
           t.check(false, e.message())
         }

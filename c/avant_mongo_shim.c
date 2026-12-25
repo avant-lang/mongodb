@@ -2058,30 +2058,33 @@ char *avant_mongo_aggregate(void *coll, const char *pipeline_json, int64_t plen,
 }
 
 /* Shared bulk-write executor for both JSON and raw BSON entrypoints.
- * Takes ownership of opts (may be NULL) and sess_slot; caller owns wrap.
+ * Does NOT take ownership of opts (caller frees if heap-allocated); takes ownership of sess_slot; caller owns wrap.
  * On success, returns 1 and initializes out_reply (caller must bson_destroy).
  * On failure, sets thread-local error and returns 0. */
-static int execute_bulk_write_bson(AvantMongoCollection *col, const bson_t *wrap, bson_t *opts, int sess_slot, bson_t *out_reply) {
+static int execute_bulk_write_bson(AvantMongoCollection *col, const bson_t *wrap, const bson_t *opts, int sess_slot, bson_t *out_reply) {
     int has_bdv = 0;
     bool bdv_val = false;
     bson_t *clean_opts = NULL;
+    const bson_t *use_opts = opts;
     if (opts) {
-        clean_opts = bson_new();
-        bson_iter_t oi;
-        if (bson_iter_init(&oi, opts)) {
-            while (bson_iter_next(&oi)) {
-                const char *k = bson_iter_key(&oi);
-                if (strcmp(k, "bypassDocumentValidation") == 0 && BSON_ITER_HOLDS_BOOL(&oi)) {
-                    has_bdv = 1;
-                    bdv_val = bson_iter_bool(&oi);
-                } else {
-                    bson_append_iter(clean_opts, k, -1, &oi);
+        bson_iter_t bdv_it;
+        if (bson_iter_init_find(&bdv_it, opts, "bypassDocumentValidation") && BSON_ITER_HOLDS_BOOL(&bdv_it)) {
+            has_bdv = 1;
+            bdv_val = bson_iter_bool(&bdv_it);
+            clean_opts = bson_new();
+            bson_iter_t oi;
+            if (bson_iter_init(&oi, opts)) {
+                while (bson_iter_next(&oi)) {
+                    const char *k = bson_iter_key(&oi);
+                    if (strcmp(k, "bypassDocumentValidation") != 0) {
+                        bson_append_iter(clean_opts, k, -1, &oi);
+                    }
                 }
             }
+            use_opts = clean_opts;
         }
-        bson_destroy(opts);
     }
-    mongoc_bulk_operation_t *bulk = mongoc_collection_create_bulk_operation_with_opts(col->coll, clean_opts);
+    mongoc_bulk_operation_t *bulk = mongoc_collection_create_bulk_operation_with_opts(col->coll, use_opts);
     if (clean_opts) bson_destroy(clean_opts);
     if (has_bdv) mongoc_bulk_operation_set_bypass_document_validation(bulk, bdv_val);
 
@@ -2328,6 +2331,7 @@ char *avant_mongo_bulk_write(void *coll, const char *wrapped_json, int64_t wlen,
     bson_t reply;
     int ok = execute_bulk_write_bson(col, wrap, opts, sess_slot, &reply);
     bson_destroy(wrap);
+    if (opts) bson_destroy(opts);
     if (!ok) return NULL;
     char *out = bson_as_canonical_extended_json(&reply, NULL);
     bson_destroy(&reply);
@@ -2843,8 +2847,10 @@ int64_t avant_mongo_bytes_len(void *b) {
     return b ? ((AvantMongoBytes *)b)->len : 0;
 }
 
+static AvantMongoBytes g_empty_bytes_sentinel = { (uint8_t *)"", 0, 0 };
+
 void avant_mongo_bytes_free(void *b) {
-    if (!b) return;
+    if (!b || b == &g_empty_bytes_sentinel) return;
     AvantMongoBytes *ab = (AvantMongoBytes *)b;
     if (ab->owns_data) free(ab->data);
     free(ab);
@@ -4014,15 +4020,15 @@ static AvantMongoBytes *bytes_from_bson(const bson_t *doc) {
     return ab;
 }
 
-static int parse_bson_doc_static(const uint8_t *data, int64_t len, bson_t *out, int *out_allocated) {
-    *out_allocated = 0;
+static const uint8_t g_empty_bson[5] = { 0x05, 0x00, 0x00, 0x00, 0x00 };
+
+static int parse_bson_doc_static(const uint8_t *data, int64_t len, bson_t *out) {
     if (len < 0 || (!data && len > 0)) {
         set_err("invalid bson buffer");
         return 0;
     }
     if (!data || len == 0) {
-        bson_init(out);
-        *out_allocated = 1;
+        bson_init_static(out, g_empty_bson, sizeof(g_empty_bson));
         return 1;
     }
     if (len < 5 || len > 16777216LL) {
@@ -4037,8 +4043,11 @@ static int parse_bson_doc_static(const uint8_t *data, int64_t len, bson_t *out, 
     return 1;
 }
 
-static bson_t *parse_bson_opts_for(const uint8_t *data, int64_t len, AvantMongoClient *owner, int *out_sess_slot, int *had_err) {
+static const bson_t *parse_bson_opts_for(const uint8_t *data, int64_t len, AvantMongoClient *owner,
+                                         bson_t *static_out, int *out_allocated,
+                                         int *out_sess_slot, int *had_err) {
     *had_err = 0;
+    *out_allocated = 0;
     if (out_sess_slot) *out_sess_slot = 0;
     if (len < 0 || (!data && len > 0)) {
         set_err("invalid bson buffer");
@@ -4046,16 +4055,13 @@ static bson_t *parse_bson_opts_for(const uint8_t *data, int64_t len, AvantMongoC
         return NULL;
     }
     if (!data || len == 0) return NULL;
-    bson_t view;
-    int alloc = 0;
-    if (!parse_bson_doc_static(data, len, &view, &alloc)) {
+    if (!parse_bson_doc_static(data, len, static_out)) {
         *had_err = 1;
         return NULL;
     }
     bson_iter_t it;
-    if (bson_iter_init_find(&it, &view, "$sessionId")) {
+    if (bson_iter_init_find(&it, static_out, "$sessionId")) {
         if (!out_sess_slot || !BSON_ITER_HOLDS_INT(&it)) {
-            if (alloc) bson_destroy(&view);
             set_err("invalid or unsupported $sessionId");
             *had_err = 1;
             return NULL;
@@ -4064,21 +4070,19 @@ static bson_t *parse_bson_opts_for(const uint8_t *data, int64_t len, AvantMongoC
         int slot = 0;
         mongoc_client_session_t *sess = acquire_session(sid, owner, &slot);
         if (!sess) {
-            if (alloc) bson_destroy(&view);
             set_err("invalid, closed, or foreign session");
             *had_err = 1;
             return NULL;
         }
         bson_t *clean = bson_new();
         bson_iter_t ci;
-        if (bson_iter_init(&ci, &view)) {
+        if (bson_iter_init(&ci, static_out)) {
             while (bson_iter_next(&ci)) {
                 if (strcmp(bson_iter_key(&ci), "$sessionId") != 0) {
                     bson_append_iter(clean, bson_iter_key(&ci), -1, &ci);
                 }
             }
         }
-        if (alloc) bson_destroy(&view);
         bson_error_t err;
         if (!mongoc_client_session_append(sess, clean, &err)) {
             release_session_slot(slot);
@@ -4088,11 +4092,10 @@ static bson_t *parse_bson_opts_for(const uint8_t *data, int64_t len, AvantMongoC
             return NULL;
         }
         *out_sess_slot = slot;
+        *out_allocated = 1;
         return clean;
     }
-    bson_t *copy = bson_copy(&view);
-    if (alloc) bson_destroy(&view);
-    return copy;
+    return static_out;
 }
 
 void *avant_mongo_insert_one_bson(void *coll, const uint8_t *doc_data, int64_t doc_len,
@@ -4100,19 +4103,15 @@ void *avant_mongo_insert_one_bson(void *coll, const uint8_t *doc_data, int64_t d
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t doc;
-    int doc_alloc = 0;
-    if (!parse_bson_doc_static(doc_data, doc_len, &doc, &doc_alloc)) return NULL;
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (doc_alloc) bson_destroy(&doc);
-        return NULL;
-    }
+    if (!parse_bson_doc_static(doc_data, doc_len, &doc)) return NULL;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     bson_t reply;
     bson_error_t err;
     bool ok = mongoc_collection_insert_one(col->coll, &doc, opts, &reply, &err);
-    if (doc_alloc) bson_destroy(&doc);
-    if (opts) bson_destroy(opts);
+    if (oalloc) bson_destroy((bson_t *)opts);
     release_session_slot(sess_slot);
     if (!ok) {
         set_last_reply_bson(&reply);
@@ -4130,50 +4129,47 @@ void *avant_mongo_find_bson(void *coll, const uint8_t *filter_data, int64_t filt
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t filter;
-    int f_alloc = 0;
-    if (!parse_bson_doc_static(filter_data, filter_len, &filter, &f_alloc)) return NULL;
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (f_alloc) bson_destroy(&filter);
-        return NULL;
-    }
+    if (!parse_bson_doc_static(filter_data, filter_len, &filter)) return NULL;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(col->coll, &filter, opts, NULL);
-    if (f_alloc) bson_destroy(&filter);
-    if (opts) bson_destroy(opts);
+    if (oalloc) bson_destroy((bson_t *)opts);
 
-    size_t cap = 256;
+    const size_t max_payload = ((size_t)INT64_MAX < SIZE_MAX - sizeof(AvantMongoBytes))
+        ? (size_t)INT64_MAX
+        : (SIZE_MAX - sizeof(AvantMongoBytes));
+    AvantMongoBytes *ab = NULL;
+    size_t cap = 0;
     size_t len = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) {
-        mongoc_cursor_destroy(cursor);
-        release_session_slot(sess_slot);
-        set_err("out of memory");
-        return NULL;
-    }
     const bson_t *doc = NULL;
     while (mongoc_cursor_next(cursor, &doc)) {
-        if ((size_t)doc->len > SIZE_MAX - len) {
-            free(buf);
+        if ((size_t)doc->len > max_payload - len) {
+            free(ab);
             mongoc_cursor_destroy(cursor);
             release_session_slot(sess_slot);
             set_err("result set exceeds memory limit");
             return NULL;
         }
-        size_t need = len + doc->len;
+        size_t need = len + (size_t)doc->len;
         if (need > cap) {
-            while (cap < need) cap = (cap > SIZE_MAX / 2) ? need : cap * 2;
-            uint8_t *nbuf = (uint8_t *)realloc(buf, cap);
-            if (!nbuf) {
-                free(buf);
+            size_t ncap = cap ? cap : 256;
+            while (ncap < need) {
+                ncap = (ncap > max_payload / 2) ? need : ncap * 2;
+            }
+            AvantMongoBytes *nab = (AvantMongoBytes *)realloc(ab, sizeof(AvantMongoBytes) + ncap);
+            if (!nab) {
+                free(ab);
                 mongoc_cursor_destroy(cursor);
                 release_session_slot(sess_slot);
                 set_err("out of memory");
                 return NULL;
             }
-            buf = nbuf;
+            ab = nab;
+            cap = ncap;
         }
-        memcpy(buf + len, bson_get_data(doc), doc->len);
+        memcpy((uint8_t *)(ab + 1) + len, bson_get_data(doc), doc->len);
         len += doc->len;
     }
     bson_error_t err;
@@ -4181,7 +4177,7 @@ void *avant_mongo_find_bson(void *coll, const uint8_t *filter_data, int64_t filt
     if (mongoc_cursor_error_document(cursor, &err, &err_doc)) {
         set_last_reply_bson(err_doc);
         set_bson_err(&err, err_doc);
-        free(buf);
+        free(ab);
         mongoc_cursor_destroy(cursor);
         release_session_slot(sess_slot);
         return NULL;
@@ -4189,15 +4185,12 @@ void *avant_mongo_find_bson(void *coll, const uint8_t *filter_data, int64_t filt
     mongoc_cursor_destroy(cursor);
     release_session_slot(sess_slot);
 
-    AvantMongoBytes *ab = (AvantMongoBytes *)malloc(sizeof(AvantMongoBytes));
     if (!ab) {
-        free(buf);
-        set_err("out of memory");
-        return NULL;
+        return &g_empty_bytes_sentinel;
     }
-    ab->data = buf;
+    ab->data = (uint8_t *)(ab + 1);
     ab->len = (int64_t)len;
-    ab->owns_data = 1;
+    ab->owns_data = 0;
     return ab;
 }
 
@@ -4213,29 +4206,36 @@ void *avant_mongo_find_one_bson(void *coll, const uint8_t *filter_data, int64_t 
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t filter;
-    int f_alloc = 0;
-    if (!parse_bson_doc_static(filter_data, filter_len, &filter, &f_alloc)) return NULL;
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (f_alloc) bson_destroy(&filter);
-        return NULL;
-    }
+    if (!parse_bson_doc_static(filter_data, filter_len, &filter)) return NULL;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     bson_t static_opts;
+    bson_t *owned_opts = oalloc ? (bson_t *)opts : NULL;
     const bson_t *use_opts = NULL;
     if (!opts) {
         bson_init_static(&static_opts, g_limit1_bson, sizeof(g_limit1_bson));
         use_opts = &static_opts;
     } else {
         bson_iter_t lit;
-        if (!bson_iter_init_find(&lit, opts, "limit")) {
-            BSON_APPEND_INT64(opts, "limit", 1);
+        if (bson_iter_init_find(&lit, opts, "limit")) {
+            use_opts = opts;
+        } else {
+            if (!owned_opts) {
+                owned_opts = bson_copy(opts);
+                if (!owned_opts) {
+                    release_session_slot(sess_slot);
+                    set_err("out of memory");
+                    return NULL;
+                }
+            }
+            BSON_APPEND_INT64(owned_opts, "limit", 1);
+            use_opts = owned_opts;
         }
-        use_opts = opts;
     }
     mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(col->coll, &filter, use_opts, NULL);
-    if (f_alloc) bson_destroy(&filter);
-    if (opts) bson_destroy(opts);
+    if (owned_opts) bson_destroy(owned_opts);
 
     const bson_t *doc = NULL;
     AvantMongoBytes *ab = NULL;
@@ -4265,25 +4265,16 @@ void *avant_mongo_replace_one_bson(void *coll, const uint8_t *filter_data, int64
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t filter, repl;
-    int f_alloc = 0, r_alloc = 0;
-    if (!parse_bson_doc_static(filter_data, filter_len, &filter, &f_alloc)) return NULL;
-    if (!parse_bson_doc_static(repl_data, repl_len, &repl, &r_alloc)) {
-        if (f_alloc) bson_destroy(&filter);
-        return NULL;
-    }
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (f_alloc) bson_destroy(&filter);
-        if (r_alloc) bson_destroy(&repl);
-        return NULL;
-    }
+    if (!parse_bson_doc_static(filter_data, filter_len, &filter)) return NULL;
+    if (!parse_bson_doc_static(repl_data, repl_len, &repl)) return NULL;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     bson_t reply;
     bson_error_t err;
     bool ok = mongoc_collection_replace_one(col->coll, &filter, &repl, opts, &reply, &err);
-    if (f_alloc) bson_destroy(&filter);
-    if (r_alloc) bson_destroy(&repl);
-    if (opts) bson_destroy(opts);
+    if (oalloc) bson_destroy((bson_t *)opts);
     release_session_slot(sess_slot);
     if (!ok) {
         set_last_reply_bson(&reply);
@@ -4302,27 +4293,18 @@ void *avant_mongo_update_bson(void *coll, const uint8_t *filter_data, int64_t fi
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t filter, upd;
-    int f_alloc = 0, u_alloc = 0;
-    if (!parse_bson_doc_static(filter_data, filter_len, &filter, &f_alloc)) return NULL;
-    if (!parse_bson_doc_static(upd_data, upd_len, &upd, &u_alloc)) {
-        if (f_alloc) bson_destroy(&filter);
-        return NULL;
-    }
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (f_alloc) bson_destroy(&filter);
-        if (u_alloc) bson_destroy(&upd);
-        return NULL;
-    }
+    if (!parse_bson_doc_static(filter_data, filter_len, &filter)) return NULL;
+    if (!parse_bson_doc_static(upd_data, upd_len, &upd)) return NULL;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     bson_t reply;
     bson_error_t err;
     bool ok = multi
         ? mongoc_collection_update_many(col->coll, &filter, &upd, opts, &reply, &err)
         : mongoc_collection_update_one(col->coll, &filter, &upd, opts, &reply, &err);
-    if (f_alloc) bson_destroy(&filter);
-    if (u_alloc) bson_destroy(&upd);
-    if (opts) bson_destroy(opts);
+    if (oalloc) bson_destroy((bson_t *)opts);
     release_session_slot(sess_slot);
     if (!ok) {
         set_last_reply_bson(&reply);
@@ -4341,21 +4323,14 @@ void *avant_mongo_find_and_modify_bson(void *coll, const uint8_t *filter_data, i
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t filter, upd;
-    int f_alloc = 0, u_alloc = 0;
-    if (!parse_bson_doc_static(filter_data, filter_len, &filter, &f_alloc)) return NULL;
+    if (!parse_bson_doc_static(filter_data, filter_len, &filter)) return NULL;
     if (!remove_flag) {
-        if (!parse_bson_doc_static(upd_data, upd_len, &upd, &u_alloc)) {
-            if (f_alloc) bson_destroy(&filter);
-            return NULL;
-        }
+        if (!parse_bson_doc_static(upd_data, upd_len, &upd)) return NULL;
     }
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts_doc = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (f_alloc) bson_destroy(&filter);
-        if (u_alloc) bson_destroy(&upd);
-        return NULL;
-    }
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts_doc = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     mongoc_find_and_modify_opts_t *fopts = mongoc_find_and_modify_opts_new();
     mongoc_find_and_modify_flags_t flags = remove_flag ? MONGOC_FIND_AND_MODIFY_REMOVE : MONGOC_FIND_AND_MODIFY_NONE;
     if (!remove_flag) {
@@ -4392,9 +4367,7 @@ void *avant_mongo_find_and_modify_bson(void *coll, const uint8_t *filter_data, i
                     if (mt < 0 || mt > (int64_t)UINT32_MAX) {
                         bson_destroy(&extra);
                         mongoc_find_and_modify_opts_destroy(fopts);
-                        if (f_alloc) bson_destroy(&filter);
-                        if (u_alloc) bson_destroy(&upd);
-                        bson_destroy(opts_doc);
+                        if (oalloc) bson_destroy((bson_t *)opts_doc);
                         release_session_slot(sess_slot);
                         set_err("invalid maxTimeMS");
                         return NULL;
@@ -4414,9 +4387,7 @@ void *avant_mongo_find_and_modify_bson(void *coll, const uint8_t *filter_data, i
     bool ok = mongoc_collection_find_and_modify_with_opts(col->coll, &filter, fopts, &reply, &err);
     bson_destroy(&extra);
     mongoc_find_and_modify_opts_destroy(fopts);
-    if (f_alloc) bson_destroy(&filter);
-    if (u_alloc) bson_destroy(&upd);
-    if (opts_doc) bson_destroy(opts_doc);
+    if (oalloc) bson_destroy((bson_t *)opts_doc);
     release_session_slot(sess_slot);
     if (!ok) {
         set_last_reply_bson(&reply);
@@ -4443,21 +4414,17 @@ void *avant_mongo_delete_bson(void *coll, const uint8_t *filter_data, int64_t fi
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t filter;
-    int f_alloc = 0;
-    if (!parse_bson_doc_static(filter_data, filter_len, &filter, &f_alloc)) return NULL;
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (f_alloc) bson_destroy(&filter);
-        return NULL;
-    }
+    if (!parse_bson_doc_static(filter_data, filter_len, &filter)) return NULL;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     bson_t reply;
     bson_error_t err;
     bool ok = multi
         ? mongoc_collection_delete_many(col->coll, &filter, opts, &reply, &err)
         : mongoc_collection_delete_one(col->coll, &filter, opts, &reply, &err);
-    if (f_alloc) bson_destroy(&filter);
-    if (opts) bson_destroy(opts);
+    if (oalloc) bson_destroy((bson_t *)opts);
     release_session_slot(sess_slot);
     if (!ok) {
         set_last_reply_bson(&reply);
@@ -4475,19 +4442,15 @@ int64_t avant_mongo_count_bson(void *coll, const uint8_t *filter_data, int64_t f
     if (!coll) { set_err("collection closed"); return -1; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t filter;
-    int f_alloc = 0;
-    if (!parse_bson_doc_static(filter_data, filter_len, &filter, &f_alloc)) return -1;
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (f_alloc) bson_destroy(&filter);
-        return -1;
-    }
+    if (!parse_bson_doc_static(filter_data, filter_len, &filter)) return -1;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return -1;
     bson_t reply;
     bson_error_t err;
     int64_t n = mongoc_collection_count_documents(col->coll, &filter, opts, NULL, &reply, &err);
-    if (f_alloc) bson_destroy(&filter);
-    if (opts) bson_destroy(opts);
+    if (oalloc) bson_destroy((bson_t *)opts);
     release_session_slot(sess_slot);
     if (n < 0) {
         set_last_reply_bson(&reply);
@@ -4504,17 +4467,14 @@ void *avant_mongo_bulk_write_bson(void *coll, const uint8_t *wrapped_data, int64
     if (!coll) { set_err("collection closed"); return NULL; }
     AvantMongoCollection *col = (AvantMongoCollection *)coll;
     bson_t wrap;
-    int w_alloc = 0;
-    if (!parse_bson_doc_static(wrapped_data, wrapped_len, &wrap, &w_alloc)) return NULL;
-    int oerr = 0, sess_slot = 0;
-    bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &sess_slot, &oerr);
-    if (oerr) {
-        if (w_alloc) bson_destroy(&wrap);
-        return NULL;
-    }
+    if (!parse_bson_doc_static(wrapped_data, wrapped_len, &wrap)) return NULL;
+    bson_t opts_view;
+    int oerr = 0, oalloc = 0, sess_slot = 0;
+    const bson_t *opts = parse_bson_opts_for(opts_data, opts_len, col->owner, &opts_view, &oalloc, &sess_slot, &oerr);
+    if (oerr) return NULL;
     bson_t reply;
     int ok = execute_bulk_write_bson(col, &wrap, opts, sess_slot, &reply);
-    if (w_alloc) bson_destroy(&wrap);
+    if (oalloc) bson_destroy((bson_t *)opts);
     if (!ok) return NULL;
     AvantMongoBytes *ab = bytes_from_bson(&reply);
     bson_destroy(&reply);

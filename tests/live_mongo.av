@@ -13,6 +13,8 @@ fn is_ok(r: Void | mongo.MongoError): Bool {
 
 fn main {
   uri = process.env("MONGODB_URI") ?? "mongodb://127.0.0.1:27017/?replicaSet=rs0"
+  topo = process.env("MONGODB_TOPOLOGY") ?? "replicaset"
+  is_clustered = topo != "standalone"
   t = testing.Test.new()
 
   t.test("Live CRUD, GridFS binary Bytes roundtrip, Transactions, and 8-thread Pool", () {
@@ -69,22 +71,24 @@ fn main {
       t.check(false, e.message())
     }
 
-    // Multi-document transaction on replica set
-    sess = c.start_session() else e {
-      t.check(false, e.message())
-      return nil
+    // Multi-document transaction (replica set / sharded / load-balanced)
+    if is_clustered {
+      sess = c.start_session() else e {
+        t.check(false, e.message())
+        return nil
+      }
+      defer sess.close()
+      t.check(is_ok(sess.start_transaction()), "live start_transaction")
+      s_opts = "{\"$sessionId\":${sess.id()}}"
+      _ = coll.insert_one("{\"tx\":\"ok\"}", s_opts)
+      t.check(is_ok(sess.commit_transaction()), "live commit_transaction")
+      if cnt = coll.count_documents("{\"tx\":\"ok\"}") {
+        t.check(cnt == 1, "live transaction committed doc visible")
+      } else e {
+        t.check(false, e.message())
+      }
+      _ = coll.drop()
     }
-    defer sess.close()
-    t.check(is_ok(sess.start_transaction()), "live start_transaction")
-    s_opts = "{\"$sessionId\":${sess.id()}}"
-    _ = coll.insert_one("{\"tx\":\"ok\"}", s_opts)
-    t.check(is_ok(sess.commit_transaction()), "live commit_transaction")
-    if cnt = coll.count_documents("{\"tx\":\"ok\"}") {
-      t.check(cnt == 1, "live transaction committed doc visible")
-    } else e {
-      t.check(false, e.message())
-    }
-    _ = coll.drop()
 
     // 8-thread Pool concurrency
     p = mongo.connect_pool(uri) else e {
@@ -278,33 +282,57 @@ fn main {
     }
     t.check((bcoll.count_documents_bson(flt_bytes) ?? 0) == 1, "live bulk_write_bson doc visible")
 
-    // Session.with_transaction helper
-    tx_sess = c.start_session() else e {
-      t.check(false, e.message())
-      return nil
-    }
-    defer tx_sess.close()
-    tx_res = tx_sess.with_transaction((s: mongo.Session): (Void | mongo.MongoError) {
-      s_opts = "{\"$sessionId\":${s.id()}}"
-      _ = bcoll.insert_one("{\"tx_helper\":1}", s_opts)?
-      return
-    })
-    t.check(is_ok(tx_res), "live Session.with_transaction committed")
-    t.check((bcoll.count_documents("{\"tx_helper\":1}") ?? 0) == 1, "live with_transaction doc visible")
+    if is_clustered {
+      // Session.with_transaction helper
+      tx_sess = c.start_session() else e {
+        t.check(false, e.message())
+        return nil
+      }
+      defer tx_sess.close()
+      tx_res = tx_sess.with_transaction((s: mongo.Session): (Void | mongo.MongoError) {
+        s_opts = "{\"$sessionId\":${s.id()}}"
+        _ = bcoll.insert_one("{\"tx_helper\":1}", s_opts)?
+        return
+      })
+      t.check(is_ok(tx_res), "live Session.with_transaction committed")
+      t.check((bcoll.count_documents("{\"tx_helper\":1}") ?? 0) == 1, "live with_transaction doc visible")
 
-    // Pool.watch (owns popped Client and releases it on cs.close())
-    pcs = p.watch("avant_live", "bson_items") else e {
-      t.check(false, "Pool.watch failed: ${e.message()}")
-      return nil
+      // Pool.watch (owns popped Client and releases it on cs.close())
+      pcs = p.watch("avant_live", "bson_items") else e {
+        t.check(false, "Pool.watch failed: ${e.message()}")
+        return nil
+      }
+      _ = bcoll.insert_one("{\"watched\":1}")
+      ev_opt = pcs.next() else e {
+        t.check(false, "Pool.watch next failed: ${e.message()}")
+        return nil
+      }
+      t.check(!ev_opt.is_nil(), "live Pool.watch received insert event")
+      pcs.close()
+      t.check(pcs.is_closed(), "live Pool.watch closed and returned client to pool")
+    } else {
+      // Standalone topology: transactions & change streams return clean MongoError
+      if tx_sess = c.start_session() {
+        defer tx_sess.close()
+        tx_res = tx_sess.with_transaction((s: mongo.Session): (Void | mongo.MongoError) {
+          s_opts = "{\"$sessionId\":${s.id()}}"
+          _ = bcoll.insert_one("{\"tx_helper\":1}", s_opts)?
+          return
+        })
+        t.check(!is_ok(tx_res), "standalone with_transaction returns clean MongoError")
+      } else _ {
+        t.check(true, "standalone start_session rejected cleanly")
+      }
+      if pcs = p.watch("avant_live", "bson_items") {
+        defer pcs.close()
+        switch pcs.next() {
+          case mongo.MongoError { t.check(true, "standalone Pool.watch.next returns clean MongoError") }
+          else { t.check(false, "standalone Pool.watch expected MongoError") }
+        }
+      } else _ {
+        t.check(true, "standalone Pool.watch rejected cleanly")
+      }
     }
-    _ = bcoll.insert_one("{\"watched\":1}")
-    ev_opt = pcs.next() else e {
-      t.check(false, "Pool.watch next failed: ${e.message()}")
-      return nil
-    }
-    t.check(!ev_opt.is_nil(), "live Pool.watch received insert event")
-    pcs.close()
-    t.check(pcs.is_closed(), "live Pool.watch closed and returned client to pool")
 
     _ = bcoll.drop()
     nil

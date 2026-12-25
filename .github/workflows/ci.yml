@@ -17,12 +17,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
-  test:
+  unit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      MONGO_IMAGE: public.ecr.aws/docker/library/mongo:8.0
-      MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -55,8 +52,9 @@ jobs:
           sudo cmake --install /tmp/libmongocrypt-build
           rm -rf /tmp/libmongocrypt.tar.gz /tmp/libmongocrypt-1.17.0 /tmp/libmongocrypt-build
 
-          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz \
-            | tar -xz -C /tmp
+          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz -o /tmp/mongo-c-driver.tar.gz
+          echo "4012109159c877b9784b9f34e204f7ab9615400bb099e6a37099c6bdb0bd6556  /tmp/mongo-c-driver.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/mongo-c-driver.tar.gz -C /tmp
           cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongo-c-driver-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
@@ -67,18 +65,21 @@ jobs:
             -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF
           cmake --build /tmp/mongo-c-driver-build -j"$(nproc)"
           sudo cmake --install /tmp/mongo-c-driver-build
-          rm -rf /tmp/mongo-c-driver-2.2.2 /tmp/mongo-c-driver-build
+          rm -rf /tmp/mongo-c-driver.tar.gz /tmp/mongo-c-driver-2.2.2 /tmp/mongo-c-driver-build
 
       - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
         run: |
           echo "PKG_CONFIG_PATH=/usr/local/mongoc2/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/usr/local/mongoc2/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Install Avant
+      - name: Install Avant v0.86.0
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.avant"
-          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
-            | tar -xz -C "$HOME/.avant" --strip-components=1
+          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
+          echo "80e7721134ae13515b51f1c61ff97973faa6c40be3f88af82a05dc67574b762f  /tmp/avant.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
+          rm -f /tmp/avant.tar.gz
           echo "$HOME/.avant" >> "$GITHUB_PATH"
 
       - name: Format check
@@ -88,45 +89,229 @@ jobs:
         run: avant test --coverage --junit junit.xml
 
       - name: Mutation tests
-        run: avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 90 tests/test_mongo.av
+        run: avant test --mutate --jobs 4 --mutate-filter /mongo.av --mutate-min 95 tests/test_mongo.av
 
-      - name: Start MongoDB 8.0 replica set (rs0)
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/lcov.info') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/lcov.info
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit.xml
+          flags: unit
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
+  live:
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [standalone, replicaset, sharded, load-balanced]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev libsasl2-dev zlib1g-dev libzstd-dev python3
+
+      - name: Restore mongo-c-driver 2.2.2 + libmongocrypt 1.17.0 cache
+        id: cache-mongoc
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/mongoc2
+          key: mongoc2-2.2.2-csfle-1.17.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build libmongocrypt 1.17.0 + mongo-c-driver 2.2.2 (if cache miss)
+        if: steps.cache-mongoc.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          # GLIBC_TUNABLES=glibc.pthread.rseq=1 prevents SERVER-121912 aborts on kernel 6.19+.
-          docker run -d --name avant-mongo-ci \
-            -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
-            -p 127.0.0.1:27017:27017 \
-            "$MONGO_IMAGE" \
-            --replSet rs0 --bind_ip_all \
-            --setParameter enableTestCommands=1 \
-            --setParameter acceptApiVersion2=1 \
-            --setParameter transactionLifetimeLimitSeconds=20 \
-            --setParameter minWaitForStreamingHelloMillis=0
-          for _ in $(seq 1 40); do
-            if docker exec avant-mongo-ci mongosh --quiet --eval 'db.runCommand({ping:1}).ok' >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          docker exec avant-mongo-ci mongosh --quiet --eval 'rs.initiate({_id:"rs0", members:[{_id:0, host:"127.0.0.1:27017"}]})'
-          for _ in $(seq 1 40); do
-            if docker exec avant-mongo-ci mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)' >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
+          curl -fsSL https://github.com/mongodb/libmongocrypt/archive/refs/tags/1.17.0.tar.gz -o /tmp/libmongocrypt.tar.gz
+          echo "ab02791be452f649960023e6316580c4d81a6f26d6ec2280b8bf8e27ee450092  /tmp/libmongocrypt.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/libmongocrypt.tar.gz -C /tmp
+          cmake -S /tmp/libmongocrypt-1.17.0 -B /tmp/libmongocrypt-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DBUILD_VERSION=1.17.0 \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_ONLINE_TESTS=OFF
+          cmake --build /tmp/libmongocrypt-build -j"$(nproc)"
+          sudo cmake --install /tmp/libmongocrypt-build
+          rm -rf /tmp/libmongocrypt.tar.gz /tmp/libmongocrypt-1.17.0 /tmp/libmongocrypt-build
 
-      - name: Live MongoDB 8.0 integration tests
+          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz -o /tmp/mongo-c-driver.tar.gz
+          echo "4012109159c877b9784b9f34e204f7ab9615400bb099e6a37099c6bdb0bd6556  /tmp/mongo-c-driver.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/mongo-c-driver.tar.gz -C /tmp
+          cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongo-c-driver-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DCMAKE_PREFIX_PATH=/usr/local/mongoc2 \
+            -DENABLE_CLIENT_SIDE_ENCRYPTION=ON \
+            -DENABLE_TESTS=OFF \
+            -DENABLE_EXAMPLES=OFF \
+            -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF
+          cmake --build /tmp/mongo-c-driver-build -j"$(nproc)"
+          sudo cmake --install /tmp/mongo-c-driver-build
+          rm -rf /tmp/mongo-c-driver.tar.gz /tmp/mongo-c-driver-2.2.2 /tmp/mongo-c-driver-build
+
+      - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
+        run: |
+          echo "PKG_CONFIG_PATH=/usr/local/mongoc2/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/usr/local/mongoc2/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Install Avant v0.86.0
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.avant"
+          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
+          echo "80e7721134ae13515b51f1c61ff97973faa6c40be3f88af82a05dc67574b762f  /tmp/avant.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
+          rm -f /tmp/avant.tar.gz
+          echo "$HOME/.avant" >> "$GITHUB_PATH"
+
+      - name: Start MongoDB 8.0 topology (${{ matrix.topology }})
+        run: |
+          set -euo pipefail
+          TOPO="${{ matrix.topology }}"
+          IMG="public.ecr.aws/docker/library/mongo:8.0"
+          pull_image() {
+            local img="$1"
+            for attempt in 1 2 3; do
+              if docker pull "$img"; then
+                return 0
+              fi
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+          wait_until() {
+            local desc="$1"
+            shift
+            for _ in $(seq 1 45); do
+              if "$@"; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Timed out waiting for: $desc" >&2
+            return 1
+          }
+          pull_image "$IMG"
+          # GLIBC_TUNABLES=glibc.pthread.rseq=1 prevents SERVER-121912 aborts on kernel 6.19+.
+          case "$TOPO" in
+            standalone)
+              docker run -d --rm --name avant-mongo-ci \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                -p 127.0.0.1:27017:27017 \
+                "$IMG" --port 27017 --bind_ip_all
+              wait_until "standalone ping" bash -c 'docker exec avant-mongo-ci mongosh --port 27017 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              echo "MONGODB_URI=mongodb://127.0.0.1:27017/" >> "$GITHUB_ENV"
+              ;;
+            replicaset)
+              docker run -d --rm --name avant-mongo-ci \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                -p 127.0.0.1:27017:27017 \
+                "$IMG" --replSet rs0 --port 27017 --bind_ip_all \
+                --setParameter enableTestCommands=1 \
+                --setParameter acceptApiVersion2=1 \
+                --setParameter transactionLifetimeLimitSeconds=20 \
+                --setParameter minWaitForStreamingHelloMillis=0
+              wait_until "replicaset ping" bash -c 'docker exec avant-mongo-ci mongosh --port 27017 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec avant-mongo-ci mongosh --port 27017 --quiet --eval 'rs.initiate({_id:"rs0", members:[{_id:0, host:"127.0.0.1:27017"}]})'
+              wait_until "replicaset primary" bash -c 'docker exec avant-mongo-ci mongosh --port 27017 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true'
+              echo "MONGODB_URI=mongodb://127.0.0.1:27017/?replicaSet=rs0" >> "$GITHUB_ENV"
+              ;;
+            sharded)
+              docker network create avant-sharded-net
+              docker run -d --rm --name avant-cfg --network avant-sharded-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --configsvr --replSet cfg --port 27019 --bind_ip_all
+              docker run -d --rm --name avant-sh1 --network avant-sharded-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --shardsvr --replSet sh1 --port 27018 --bind_ip_all
+              wait_until "cfg + sh1 ping" bash -c 'docker exec avant-cfg mongosh --port 27019 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1 && docker exec avant-sh1 mongosh --port 27018 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec avant-cfg mongosh --port 27019 --quiet --eval 'rs.initiate({_id:"cfg",configsvr:true,members:[{_id:0,host:"avant-cfg:27019"}]})'
+              docker exec avant-sh1 mongosh --port 27018 --quiet --eval 'rs.initiate({_id:"sh1",members:[{_id:0,host:"avant-sh1:27018"}]})'
+              wait_until "cfg + sh1 primary" bash -c 'docker exec avant-cfg mongosh --port 27019 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true && docker exec avant-sh1 mongosh --port 27018 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true'
+              docker run -d --rm --name avant-mongos --network avant-sharded-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                -p 127.0.0.1:27017:27017 \
+                "$IMG" mongos --configdb cfg/avant-cfg:27019 --port 27017 --bind_ip_all
+              wait_until "mongos ping" bash -c 'docker exec avant-mongos mongosh --port 27017 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec avant-mongos mongosh --port 27017 --quiet --eval 'sh.addShard("sh1/avant-sh1:27018")'
+              echo "MONGODB_URI=mongodb://127.0.0.1:27017/" >> "$GITHUB_ENV"
+              ;;
+            load-balanced)
+              pull_image "public.ecr.aws/docker/library/haproxy:3.1-alpine"
+              docker network create avant-lb-net
+              docker run -d --rm --name avant-cfg --network avant-lb-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --configsvr --replSet cfg --port 27019 --bind_ip_all
+              docker run -d --rm --name avant-sh1 --network avant-lb-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --shardsvr --replSet sh1 --port 27018 --bind_ip_all
+              wait_until "cfg + sh1 ping" bash -c 'docker exec avant-cfg mongosh --port 27019 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1 && docker exec avant-sh1 mongosh --port 27018 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec avant-cfg mongosh --port 27019 --quiet --eval 'rs.initiate({_id:"cfg",configsvr:true,members:[{_id:0,host:"avant-cfg:27019"}]})'
+              docker exec avant-sh1 mongosh --port 27018 --quiet --eval 'rs.initiate({_id:"sh1",members:[{_id:0,host:"avant-sh1:27018"}]})'
+              wait_until "cfg + sh1 primary" bash -c 'docker exec avant-cfg mongosh --port 27019 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true && docker exec avant-sh1 mongosh --port 27018 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true'
+              docker run -d --rm --name avant-mongos --network avant-lb-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" mongos --configdb cfg/avant-cfg:27019 --port 27017 --bind_ip_all --setParameter loadBalancerPort=27020
+              wait_until "mongos ping" bash -c 'docker exec avant-mongos mongosh --port 27017 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec avant-mongos mongosh --port 27017 --quiet --eval 'sh.addShard("sh1/avant-sh1:27018")'
+              cat <<'EOF' > /tmp/haproxy.cfg
+          global
+            maxconn 256
+          defaults
+            mode tcp
+            timeout connect 5s
+            timeout client 60s
+            timeout server 60s
+          frontend mongo_in
+            bind *:27017
+            default_backend mongo_out
+          backend mongo_out
+            server m1 avant-mongos:27020 send-proxy-v2
+          EOF
+              chmod 644 /tmp/haproxy.cfg
+              docker run -d --rm --name avant-haproxy --network avant-lb-net \
+                -p 127.0.0.1:27017:27017 \
+                -v /tmp/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro \
+                public.ecr.aws/docker/library/haproxy:3.1-alpine
+              wait_until "haproxy load-balanced ping" bash -c 'docker exec avant-mongos mongosh "mongodb://avant-haproxy:27017/?loadBalanced=true" --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              echo "MONGODB_URI=mongodb://127.0.0.1:27017/?loadBalanced=true" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: Live MongoDB 8.0 integration tests (${{ matrix.topology }})
+        env:
+          MONGODB_TOPOLOGY: ${{ matrix.topology }}
         run: avant run tests/live_mongo.av
 
       - name: Cache official MongoDB specifications
+        if: matrix.topology == 'replicaset'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: spec/specifications
           key: mongodb-specifications-135c9d8
 
       - name: Checkout official MongoDB specifications
+        if: matrix.topology == 'replicaset'
         run: |
           if [ ! -d spec/specifications/.git ]; then
             mkdir -p spec
@@ -134,6 +319,7 @@ jobs:
           fi
 
       - name: Official MongoDB Specifications Test Suite (with combined coverage)
+        if: matrix.topology == 'replicaset'
         run: |
           set -euo pipefail
           mkdir -p /tmp/spec-cov
@@ -147,64 +333,20 @@ jobs:
             python3 -u tools/run_unified_spec.py --cli /tmp/spec-cov/spec_cli --uri "$MONGODB_URI" --suite "$suite"
             docker exec avant-mongo-ci mongosh --quiet --eval 'db.adminCommand({configureFailPoint:"failCommand", mode:"off"})' >/dev/null 2>&1 || true
           done
-          python3 - <<'PY'
-          def parse(p):
-              d, hit = {}, False
-              with open(p) as f:
-                  for line in f:
-                      s = line.strip()
-                      if s.startswith("SF:"):
-                          hit = s.endswith("/mongo.av") or s == "SF:mongo.av"
-                      elif s == "end_of_record":
-                          hit = False
-                      elif hit and s.startswith("DA:"):
-                          ln, cnt = map(int, s[3:].split(","))
-                          d[ln] = d.get(ln, 0) + cnt
-              return d
-          spec, unit = parse("coverage/spec.lcov"), parse("coverage/lcov.info")
-          all_lns = sorted(set(spec) | set(unit))
-          s_hit = sum(1 for k in all_lns if spec.get(k, 0) > 0)
-          u_hit = sum(1 for k in all_lns if unit.get(k, 0) > 0)
-          c_hit = sum(1 for k in all_lns if spec.get(k, 0) > 0 or unit.get(k, 0) > 0)
-          print(f"mongo.av Spec LCOV: {s_hit}/{len(all_lns)} ({100.0*s_hit/len(all_lns):.2f}%)")
-          print(f"mongo.av Unit LCOV: {u_hit}/{len(all_lns)} ({100.0*u_hit/len(all_lns):.2f}%)")
-          print(f"mongo.av Combined:  {c_hit}/{len(all_lns)} ({100.0*c_hit/len(all_lns):.2f}%)")
-          PY
 
-      - name: Stop MongoDB container
+      - name: Stop MongoDB 8.0 containers
         if: always()
-        run: docker rm -f avant-mongo-ci || true
-
-      - name: Upload unit coverage to Codecov (soft)
-        if: always() && hashFiles('coverage/lcov.info') != ''
-        continue-on-error: true
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage/lcov.info
-          flags: unit
-          fail_ci_if_error: false
-          disable_search: true
+        run: |
+          docker stop avant-mongo-ci avant-haproxy avant-mongos avant-sh1 avant-cfg 2>/dev/null || true
+          docker network rm avant-sharded-net avant-lb-net 2>/dev/null || true
 
       - name: Upload MongoDB spec coverage to Codecov (soft)
-        if: always() && hashFiles('coverage/spec.lcov') != ''
+        if: always() && matrix.topology == 'replicaset' && hashFiles('coverage/spec.lcov') != ''
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/spec.lcov
           flags: spec
-          fail_ci_if_error: false
-          disable_search: true
-
-      - name: Upload unit test analytics to Codecov (soft)
-        if: always() && hashFiles('junit.xml') != ''
-        continue-on-error: true
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: junit.xml
-          flags: unit
-          report_type: test_results
           fail_ci_if_error: false
           disable_search: true
